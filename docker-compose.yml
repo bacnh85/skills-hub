@@ -9,8 +9,23 @@ services:
       - portal-data:/app/data
     environment:
       - PORT=8787
-      # - ADMIN_TOKEN=sk_your_fixed_token      # otherwise generated and printed once at first boot
+      # - PUBLIC_BASE_URL=https://skills.example.com
+      # - TRUST_PROXY=true
+      # - ADMIN_TOKEN=sk_your_fixed_token      # break-glass / CI token (otherwise generated on first boot)
+      # - ADMIN_EMAIL=admin@example.com
+      # - ADMIN_PASSWORD=change-me-at-least-8-chars
+      # - LOCAL_AUTH_ENABLED=true
+      # - OIDC_ENABLED=true
+      # - OIDC_DISPLAY_NAME=Pocket ID
+      # - OIDC_ISSUER=https://id.example.com
+      # - OIDC_CLIENT_ID=skills-hub
+      # - OIDC_CLIENT_SECRET=                  # leave blank for Pocket ID Public Client + PKCE
+      # - OIDC_SCOPES=openid profile email groups
+      # - OIDC_ADMIN_GROUPS=skills-admins
+      # - OIDC_EDITOR_GROUPS=skills-editors
+      # - OIDC_DEFAULT_ROLE=viewer
       # - PUBLIC_SKILL_ACCESS=false
+      # - ALLOW_LOCAL_INGEST=false
       # - AI_BASE_URL=http://host.docker.internal:11434/v1
       # - AI_MODEL=llama3.1
       # - GITHUB_TOKEN=ghp_xxx

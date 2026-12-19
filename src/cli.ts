@@ -4,7 +4,9 @@
 //   push    publish changed local skills back to the hub (client tokens land pending approval)
 //   status  local-vs-lock and manifest-vs-hub drift, no writes
 // Transport is one function (callHub) so a REST fallback can replace MCP later.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -55,35 +57,64 @@ function loadManifest(p: paths): Manifest | null {
   return m;
 }
 
-const TOKEN = process.env.HUB_TOKEN ?? "";
-function requireToken() {
-  if (!TOKEN) fail("no token: set HUB_TOKEN (create one on the hub's Tokens page; ct_… for clients, admin token for auto-publish)");
+// ---------- auth store (~/.agents/auth.json, 0600 perms) ----------
+
+interface AuthEntry {
+  token: string;
+  email?: string;
+  saved_at: string;
+}
+type AuthStore = Record<string, AuthEntry>;
+
+function authStorePath(): string {
+  return join(process.env.HOME ?? "~", ".agents", "auth.json");
+}
+function loadAuthStore(): AuthStore {
+  return readJson<AuthStore>(authStorePath()) ?? {};
+}
+function saveAuthStore(store: AuthStore) {
+  const p = authStorePath();
+  mkdirSync(join(process.env.HOME ?? "~", ".agents"), { recursive: true });
+  writeFileSync(p, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+}
+function normalizeHub(hub: string): string {
+  return hub.replace(/\/+$/, "");
+}
+function getToken(hubUrl?: string): string {
+  if (process.env.HUB_TOKEN) return process.env.HUB_TOKEN;
+  if (hubUrl) {
+    const entry = loadAuthStore()[normalizeHub(hubUrl)];
+    if (entry?.token) return entry.token;
+  }
+  return "";
+}
+function requireToken(hubUrl?: string): string {
+  const tok = getToken(hubUrl);
+  if (!tok) fail("no token: run 'skills-hub login' or set HUB_TOKEN (create one on the hub's Tokens page)");
+  return tok;
+}
+
+function openBrowser(url: string) {
+  const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  try {
+    const child = execFile(cmd, args, () => {});
+    child.unref?.();
+  } catch {
+    // non-fatal: URL is always printed to stdout
+  }
 }
 
 // ---------- transport (single swap point) ----------
 
-async function callHub<T = any>(method: "GET", url: string): Promise<{ status: number; buf: Buffer }>;
-async function callHub<T = any>(method: "MCP", tool: string, args: Record<string, unknown>): Promise<T>;
-async function callHub(method: any, a: string, b?: Record<string, unknown>): Promise<any> {
-  requireToken();
-  if (method === "GET") {
-    const u = new URL(a);
-    u.searchParams.set("token", TOKEN);
-    const res = await fetch(u, { headers: { authorization: `Bearer ${TOKEN}` } });
-    return { status: res.status, buf: Buffer.from(await res.arrayBuffer()) };
-  }
-  const hub = a; // MCP form: (a=hubUrl, b=toolArgs after tool name)
-  throw new Error("unreachable");
-}
-
 async function callTool(hub: string, tool: string, args: Record<string, unknown>): Promise<string> {
-  requireToken();
-  const res = await fetch(`${hub.replace(/\/$/, "")}/mcp`, {
+  const token = requireToken(hub);
+  const res = await fetch(`${normalizeHub(hub)}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, accept: "application/json, text/event-stream" },
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}`, accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
   });
-  if (res.status === 401) fail("token rejected by hub (401)");
+  if (res.status === 401) fail("token rejected by hub (401) — try 'skills-hub login'");
   if (!res.ok) fail(`hub MCP call failed: HTTP ${res.status}`);
   const json = JSON.parse(await res.text()) as any;
   const text = json?.result?.content?.[0]?.text;
@@ -93,13 +124,85 @@ async function callTool(hub: string, tool: string, args: Record<string, unknown>
 }
 
 async function fetchTgz(hub: string, name: string, version: string): Promise<Buffer> {
-  const u = `${hub.replace(/\/$/, "")}/s/${encodeURIComponent(name)}/${encodeURIComponent(version)}.tgz`;
-  const res = await fetch(u, { headers: { authorization: `Bearer ${TOKEN}` } });
+  const token = requireToken(hub);
+  const u = `${normalizeHub(hub)}/s/${encodeURIComponent(name)}/${encodeURIComponent(version)}.tgz`;
+  const res = await fetch(u, { headers: { authorization: `Bearer ${token}` } });
   if (res.status === 401) fail(`token rejected (401) fetching ${name}@${version}`);
   if (res.status === 403) fail(`skill '${name}' is not assigned to this token`);
   if (res.status === 404) fail(`skill '${name}' version '${version}' not found on hub`);
   if (!res.ok) fail(`fetch ${name}@${version} failed: HTTP ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
+}
+
+// ---------- login / logout / whoami ----------
+
+async function cmdLogin(hubUrl: string, tokenName: string, wantWrite: boolean): Promise<void> {
+  const state = randomBytes(16).toString("hex");
+  const hub = normalizeHub(hubUrl);
+  await new Promise<void>((resolveLogin, rejectLogin) => {
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.pathname !== "/callback") {
+        res.writeHead(404).end("not found");
+        return;
+      }
+      const gotState = u.searchParams.get("state") ?? "";
+      const token = u.searchParams.get("token") ?? "";
+      const email = u.searchParams.get("email") ?? undefined;
+      if (gotState !== state || !token) {
+        res.writeHead(400, { "content-type": "text/plain" }).end("Invalid callback state or missing token.");
+        return;
+      }
+      const store = loadAuthStore();
+      store[hub] = { token, email, saved_at: new Date().toISOString() };
+      saveAuthStore(store);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><body style='font-family:system-ui;padding:40px;background:#f5f2ec;color:#1f2b26'><h2>Authenticated</h2><p>You can close this tab and return to the terminal.</p></body></html>");
+      console.log(`Logged in to ${hub}${email ? ` as ${email}` : ""}. Token saved to ${authStorePath()}.`);
+      clearTimeout(timeout);
+      srv.close(() => resolveLogin());
+    });
+    const timeout = setTimeout(() => {
+      srv.close();
+      rejectLogin(new Error("login timed out after 3 minutes"));
+    }, 180_000);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        clearTimeout(timeout);
+        rejectLogin(new Error("failed to bind loopback callback port"));
+        return;
+      }
+      const startUrl = `${hub}/auth/cli/start?port=${addr.port}&state=${encodeURIComponent(state)}&name=${encodeURIComponent(tokenName)}&write=${wantWrite ? "1" : "0"}`;
+      console.log(`Opening browser to authenticate with ${hub}…`);
+      console.log(`If it does not open automatically, visit:\n  ${startUrl}`);
+      openBrowser(startUrl);
+    });
+  });
+}
+
+function cmdLogout(hubUrl: string) {
+  const hub = normalizeHub(hubUrl);
+  const store = loadAuthStore();
+  if (!store[hub]) {
+    console.log(`No saved token for ${hub}.`);
+    return;
+  }
+  delete store[hub];
+  saveAuthStore(store);
+  console.log(`Removed saved token for ${hub}.`);
+}
+
+async function cmdWhoami(hubUrl: string) {
+  const hub = normalizeHub(hubUrl);
+  const tok = requireToken(hub);
+  const source = process.env.HUB_TOKEN ? "HUB_TOKEN env" : authStorePath();
+  const entry = loadAuthStore()[hub];
+  const listed = JSON.parse(await callTool(hub, "skills_list", {})) as { name: string }[];
+  console.log(`hub:    ${hub}`);
+  console.log(`token:  ${tok.slice(0, 8)}… (${source})`);
+  if (entry?.email) console.log(`user:   ${entry.email}`);
+  console.log(`skills: ${listed.length} visible`);
 }
 
 // ---------- local tree helpers ----------
@@ -300,19 +403,48 @@ function fail(msg: string): never {
   process.exit(1);
 }
 
+function flagValue(argv: string[], flag: string): string | undefined {
+  const idx = argv.indexOf(flag);
+  if (idx >= 0 && argv[idx + 1] && !argv[idx + 1].startsWith("--")) return argv[idx + 1];
+  const eq = argv.find((a) => a.startsWith(`${flag}=`));
+  return eq ? eq.slice(flag.length + 1) : undefined;
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
-  const rest = argv.slice(1).filter((a) => !a.startsWith("--"));
+  const hubFlag = flagValue(argv, "--hub");
+  const nameFlag = flagValue(argv, "--name");
+  const skipValues = new Set<number>();
+  for (let i = 1; i < argv.length; i++) {
+    if ((argv[i] === "--hub" || argv[i] === "--name") && argv[i + 1]) skipValues.add(i + 1);
+  }
+  const rest = argv.slice(1).filter((a, i) => !a.startsWith("--") && !skipValues.has(i + 1));
   const flags = new Set(argv.filter((a) => a.startsWith("--")));
   const cwd = process.cwd();
   const p = pathsFor(globalMode(flags), cwd);
   const manifest = loadManifest(p);
-  const hubUrl = process.env.HUB_URL ?? manifest?.hub;
-  if (!hubUrl && cmd && cmd !== "help") fail("no hub URL: set HUB_URL or add {\"hub\": …} to the manifest");
+  const hubUrl = hubFlag ?? process.env.HUB_URL ?? manifest?.hub;
+  if (!hubUrl && cmd && cmd !== "help") fail("no hub URL: pass --hub <url>, set HUB_URL, or add {\"hub\": …} to the manifest");
   const lock = readJson<Lock>(p.lock) ?? {};
 
   switch (cmd) {
+    case "login": {
+      cmdLogin(hubUrl!, nameFlag ?? "cli", flags.has("--write"))
+        .then(() => process.exit(0))
+        .catch((e) => fail(e.message));
+      break;
+    }
+    case "logout": {
+      cmdLogout(hubUrl!);
+      break;
+    }
+    case "whoami": {
+      cmdWhoami(hubUrl!)
+        .then(() => process.exit(0))
+        .catch((e) => fail(e.message));
+      break;
+    }
     case "sync": {
       if (!manifest?.skills || !Object.keys(manifest.skills).length) fail(`no skills in manifest ${p.manifest} — add {"skills": {"name": "1.2.0"}}`);
       cmdSync(p, hubUrl!, manifest, flags.has("--force"), lock)
@@ -335,11 +467,14 @@ function main() {
       console.log(`skills-hub — two-way skill sync with a skills-hub registry
 
 usage:
-  skills-hub sync    [--global] [--force]   pull manifest skills into .agents/skills/
-  skills-hub push [names…] [--global]       publish changed skills (client tokens land pending)
-  skills-hub status  [--global] [--json]    drift report, no writes
+  skills-hub login   [--hub URL] [--name LABEL] [--write]  sign in via browser (SSO or local)
+  skills-hub logout  [--hub URL]                           remove saved token
+  skills-hub whoami  [--hub URL]                           verify current token
+  skills-hub sync    [--global] [--force]                  pull manifest skills into .agents/skills/
+  skills-hub push [names…] [--global]                      publish changed skills (client tokens land pending)
+  skills-hub status  [--global] [--json]                   drift report, no writes
 
-env: HUB_URL (or manifest "hub"), HUB_TOKEN (ct_… client or admin token)
+env: HUB_URL (or manifest "hub"), HUB_TOKEN (optional override for ~/.agents/auth.json)
 manifest: ${p.manifest}   lock: ${p.lock}`);
       process.exit(cmd === "help" ? 0 : 1);
   }

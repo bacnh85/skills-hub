@@ -10,9 +10,10 @@ import {
   getVersionFile,
   publishVersion,
   approveVersion,
+  isVersionAllowedByPin,
 } from "../skills/service.ts";
 import { deleteSkills, undoDelete, updateSkillMeta } from "../skills/manage.ts";
-import { hasScope, type Actor } from "../auth.ts";
+import { hasScope, isAdmin, isEditorOrAdmin, resolveActor, type Actor } from "../auth.ts";
 import { db, usageRow } from "../db.ts";
 import * as semver from "semver";
 
@@ -117,17 +118,35 @@ function buildMcpServer(actor: Actor): McpServer {
     },
     async ({ name, version }) => {
       usageRow(tokenId, "skills_get", name, version);
-      if (tokenId !== null && !visible().some((s) => s.name === name)) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error: skill '${name}' is not assigned to your token`,
-            },
-          ],
-        };
+      let targetVersion = version;
+      if (tokenId !== null) {
+        const vis = visible().find((s) => s.name === name);
+        if (!vis) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: skill '${name}' is not assigned to your token`,
+              },
+            ],
+          };
+        }
+        if (version) {
+          if (!isVersionAllowedByPin(vis.pin, version)) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: version '${version}' is disallowed by pin '${vis.pin}'`,
+                },
+              ],
+            };
+          }
+        } else {
+          targetVersion = vis.semver;
+        }
       }
-      const r = getResolved(name, version);
+      const r = getResolved(name, targetVersion);
       if (!r)
         return {
           content: [{ type: "text", text: `Error: skill '${name}' not found` }],
@@ -159,17 +178,35 @@ function buildMcpServer(actor: Actor): McpServer {
     { name: z.string(), path: z.string(), version: z.string().optional() },
     async ({ name, path, version }) => {
       usageRow(tokenId, "skills_get_file", name, version);
-      if (tokenId !== null && !visible().some((s) => s.name === name)) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error: skill '${name}' is not assigned to your token`,
-            },
-          ],
-        };
+      let targetVersion = version;
+      if (tokenId !== null) {
+        const vis = visible().find((s) => s.name === name);
+        if (!vis) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: skill '${name}' is not assigned to your token`,
+              },
+            ],
+          };
+        }
+        if (version) {
+          if (!isVersionAllowedByPin(vis.pin, version)) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Error: version '${version}' is disallowed by pin '${vis.pin}'`,
+                },
+              ],
+            };
+          }
+        } else {
+          targetVersion = vis.semver;
+        }
       }
-      const r = getResolved(name, version);
+      const r = getResolved(name, targetVersion);
       if (!r)
         return {
           content: [{ type: "text", text: `Error: skill '${name}' not found` }],
@@ -242,19 +279,20 @@ function buildMcpServer(actor: Actor): McpServer {
           v = "0.1.0";
         }
       }
-      // Attribute the write to whoever actually made it: an admin session writes
-      // as an admin (auto-approved, like the REST API); a client token writes
+      // Attribute the write to whoever actually made it: an admin/editor session writes
+      // directly (auto-approved, like the REST API); a client token writes
       // as a client and lands pending until an admin approves it.
-      const asAdmin = actor.kind === "admin";
+      const asDirect = isEditorOrAdmin(actor);
       const r = publishVersion({
         skillName: name,
         semver: v,
         body: body_md,
         frontmatter: { description },
         files: files?.map((f) => ({ path: f.path, content: f.content })),
-        authorKind: asAdmin ? "admin" : "token",
-        authorTokenId: asAdmin ? undefined : (tokenId ?? undefined),
-        source: asAdmin ? "manual" : "client",
+        authorKind: asDirect ? "admin" : "token",
+        authorTokenId: asDirect ? undefined : (tokenId ?? undefined),
+        authorUserId: actor.kind === "user" ? actor.id : undefined,
+        source: asDirect ? "manual" : "client",
         createIfMissing: true,
       });
       usageRow(tokenId, "skills_create", name, v);
@@ -268,9 +306,9 @@ function buildMcpServer(actor: Actor): McpServer {
           ],
         };
       }
-      const state = asAdmin ? "PUBLISHED" : "PENDING";
-      const tail = asAdmin
-        ? "The admin session published it immediately."
+      const state = asDirect ? "PUBLISHED" : "PENDING";
+      const tail = asDirect
+        ? "Your session published it immediately."
         : "An admin must approve it before clients can see it.";
       return {
         content: [
@@ -283,7 +321,10 @@ function buildMcpServer(actor: Actor): McpServer {
     },
   );
 
-  if (hasScope(actor, "skills:write")) {
+  // Destructive & direct-publish tools are restricted to human editor/admin sessions,
+  // never exposed to plain client tokens with skills:write.
+  if (isEditorOrAdmin(actor)) {
+    const actorAuditKind: "admin" | "user" = actor.kind === "user" ? "user" : "admin";
     server.tool(
       "skills_update",
       "Update a skill's status and/or tags",
@@ -296,8 +337,6 @@ function buildMcpServer(actor: Actor): McpServer {
           .describe("replaces the full tag set"),
       },
       async ({ name, status, tags }) => {
-        if (!hasScope(actor, "skills:write"))
-          return denied("skills_update", name);
         usageRow(tokenId, "skills_update", name);
         if (!status && !tags)
           return {
@@ -308,7 +347,7 @@ function buildMcpServer(actor: Actor): McpServer {
               },
             ],
           };
-        const ok = updateSkillMeta(name, { status, tags }, actor.id);
+        const ok = updateSkillMeta(name, { status, tags }, actor.id, actorAuditKind);
         return {
           content: [
             {
@@ -327,10 +366,8 @@ function buildMcpServer(actor: Actor): McpServer {
       "Delete skill(s) with snapshot; returns an undo_id usable with skills_undelete",
       { names: z.array(z.string().min(1)).min(1).max(200) },
       async ({ names }) => {
-        if (!hasScope(actor, "skills:write"))
-          return denied("skills_delete", names[0]);
         usageRow(tokenId, "skills_delete", names[0]);
-        const r = deleteSkills(names, actor.id);
+        const r = deleteSkills(names, actor.id, actorAuditKind);
         return {
           content: [
             {
@@ -347,9 +384,8 @@ function buildMcpServer(actor: Actor): McpServer {
       "Restore skill(s) deleted via skills_delete, using the undo_id it returned",
       { undo_id: z.number() },
       async ({ undo_id }) => {
-        if (!hasScope(actor, "skills:write")) return denied("skills_undelete");
         usageRow(tokenId, "skills_undelete");
-        const r = undoDelete(undo_id, actor.id);
+        const r = undoDelete(undo_id, actor.id, actorAuditKind);
         if (!r)
           return {
             content: [
@@ -375,10 +411,8 @@ function buildMcpServer(actor: Actor): McpServer {
       "Publish a skill (sets status=published so assigned tokens can see it)",
       { name: z.string() },
       async ({ name }) => {
-        if (!hasScope(actor, "skills:write"))
-          return denied("skills_publish", name);
         usageRow(tokenId, "skills_publish", name);
-        const ok = updateSkillMeta(name, { status: "published" }, actor.id);
+        const ok = updateSkillMeta(name, { status: "published" }, actor.id, actorAuditKind);
         return {
           content: [
             {
@@ -397,10 +431,8 @@ function buildMcpServer(actor: Actor): McpServer {
       "Unpublish a skill (sets status=draft; clients stop seeing it, nothing is deleted)",
       { name: z.string() },
       async ({ name }) => {
-        if (!hasScope(actor, "skills:write"))
-          return denied("skills_unpublish", name);
         usageRow(tokenId, "skills_unpublish", name);
-        const ok = updateSkillMeta(name, { status: "draft" }, actor.id);
+        const ok = updateSkillMeta(name, { status: "draft" }, actor.id, actorAuditKind);
         return {
           content: [
             {
@@ -414,31 +446,27 @@ function buildMcpServer(actor: Actor): McpServer {
       },
     );
 
-    server.tool(
-      "skills_approve_version",
-      "Approve a pending skill version (admin session only)",
-      { version_id: z.number(), make_current: z.boolean().default(true) },
-      async ({ version_id, make_current }) => {
-        if (actor.kind !== "admin") {
-          usageRow(tokenId, "skills_approve_version:denied");
+    if (isAdmin(actor)) {
+      server.tool(
+        "skills_approve_version",
+        "Approve a pending skill version (admin session only)",
+        { version_id: z.number(), make_current: z.boolean().default(true) },
+        async ({ version_id, make_current }) => {
+          usageRow(tokenId, "skills_approve_version");
+          const ok = approveVersion(version_id, make_current, { kind: actorAuditKind, id: actor.id });
           return {
-            content: [{ type: "text", text: "Error: admin session required." }],
+            content: [
+              {
+                type: "text",
+                text: ok
+                  ? `Version ${version_id} approved.`
+                  : `Error: version ${version_id} not found`,
+              },
+            ],
           };
-        }
-        usageRow(tokenId, "skills_approve_version");
-        const ok = approveVersion(version_id, make_current);
-        return {
-          content: [
-            {
-              type: "text",
-              text: ok
-                ? `Version ${version_id} approved.`
-                : `Error: version ${version_id} not found`,
-            },
-          ],
-        };
-      },
-    );
+        },
+      );
+    }
   }
 
   return server;
@@ -446,8 +474,7 @@ function buildMcpServer(actor: Actor): McpServer {
 
 export function registerMcp(app: FastifyInstance) {
   app.all("/mcp", async (req, reply) => {
-    const { resolveActor } = await import("../auth.ts");
-    const actor = resolveActor(req);
+    const actor = resolveActor(req, { allowQueryToken: true });
     if (!actor)
       return reply
         .code(401)

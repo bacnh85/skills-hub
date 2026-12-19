@@ -153,9 +153,10 @@ h3 {
   color: var(--inverse-ink);
   font: inherit;
   font-size: var(--fs-sm);
-  padding: var(--sp-1);
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  white-space: nowrap;
 }
 .topbar nav button:hover,
 .topbar .tb-btn:hover {
@@ -169,6 +170,89 @@ h3 {
 .topbar nav button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.user-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.user-chip {
+  background: rgba(237, 234, 227, 0.08);
+  border: 1px solid rgba(237, 234, 227, 0.18);
+  color: var(--inverse-ink);
+  font: inherit;
+  font-size: var(--fs-xs);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.user-chip:hover {
+  background: rgba(237, 234, 227, 0.16);
+}
+.user-chip .role-tag {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  opacity: 0.8;
+  text-transform: uppercase;
+}
+.user-chip > span:first-child {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.row-actions {
+  display: inline-flex;
+  gap: 4px;
+  justify-content: flex-end;
+  align-items: center;
+}
+input[type="email"] {
+  font: inherit;
+  font-size: var(--fs-sm);
+  padding: var(--sp-1);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  min-width: 0;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--rule);
+}
+details.auth-advanced {
+  margin-top: 16px;
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+}
+details.auth-advanced summary {
+  cursor: pointer;
+  font-size: var(--fs-xs);
+  color: var(--ink-soft);
+  font-weight: 500;
 }
 
 main {
@@ -243,12 +327,14 @@ a.btn:disabled {
   cursor: not-allowed;
   background: var(--surface);
 }
-button.btn.primary {
+button.btn.primary,
+a.btn.primary {
   background: var(--forest);
   border-color: var(--forest);
   color: var(--on-accent);
 }
-button.btn.primary:hover {
+button.btn.primary:hover,
+a.btn.primary:hover {
   background: var(--forest-deep);
   border-color: var(--forest-deep);
 }
@@ -647,6 +733,8 @@ tr.row:focus-within .row-del {
   border-radius: var(--radius-md);
   padding: var(--sp-3);
   box-shadow: var(--el-sm);
+  min-width: 0;
+  overflow-x: clip;
 }
 .panel + .panel {
   margin-top: var(--sp-3);
@@ -794,11 +882,31 @@ pre.code {
 }
 .snippet {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1);
+}
+.snippet-head label {
+  margin: 0;
+  min-width: 0;
+}
+.snippet .snippet-head .btn {
+  position: static;
+  flex: 0 0 auto;
 }
 .snippet .btn {
   position: absolute;
   top: var(--sp-1);
   right: var(--sp-1);
+}
+.snippet pre.code {
+  padding-right: var(--sp-2);
 }
 .split {
   display: grid;
@@ -839,6 +947,7 @@ pre.code {
   display: flex;
   gap: var(--sp-2);
   align-items: center;
+  flex-wrap: wrap;
   font-size: var(--fs-sm);
 }
 .checkline label {
@@ -1136,6 +1245,48 @@ pre.code.diff {
   margin-top: var(--sp-3);
 }
 
+/* compact desktop / tablet band: keep brand + user-badge + theme toggle on row 1, nav cleanly below */
+@media (max-width: 1360px) {
+  .topbar {
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+  }
+  .topbar .brand span {
+    display: none;
+  }
+  .topbar nav {
+    gap: 2px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: var(--sp-1);
+  }
+  .topbar .user-badge {
+    margin-left: auto;
+  }
+  .topbar nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .topbar nav button {
+    flex: 0 0 auto;
+  }
+}
+
+@media (max-width: 820px) {
+  .editor-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* tablet band: wide ledgers scroll on their own axis instead of the page */
 @media (max-width: 1080px) {
   .ledger {
@@ -1166,14 +1317,68 @@ pre.code.diff {
   main {
     padding: var(--sp-2);
   }
+  .panel {
+    padding: var(--sp-2);
+  }
   .topbar {
     flex-wrap: wrap;
+    padding: var(--sp-2);
+    gap: var(--sp-1);
   }
   .topbar .brand span {
     display: none; /* nowrap brand + full nav don't share 390px */
   }
+  .topbar .user-badge {
+    gap: 4px;
+    margin-left: auto;
+  }
+  .topbar .tb-btn {
+    padding: 4px 6px;
+    font-size: var(--fs-xs);
+  }
+  .user-chip {
+    padding: 4px 8px;
+  }
+  .user-chip > span:first-child {
+    max-width: 96px;
+  }
+  .topbar nav {
+    order: 3;
+    margin-left: 0;
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+  }
+  .topbar nav button {
+    flex: 0 0 auto;
+  }
   .split {
     grid-template-columns: 1fr;
+  }
+  .form-row > div {
+    flex: 1 1 100% !important;
+  }
+  .toolbar input[type="text"] {
+    min-width: 0;
+    flex: 1 1 160px;
+  }
+  .kv {
+    grid-template-columns: 104px 1fr;
+  }
+  .toast {
+    left: var(--sp-2);
+    right: var(--sp-2);
+    bottom: var(--sp-2);
+    max-width: none;
+  }
+  .chat-sessions {
+    flex-wrap: wrap;
+  }
+  .page-head .actions {
+    margin-left: 0;
+    width: 100%;
+    flex-wrap: wrap;
   }
   /* fixed-layout tables must shrink with the viewport, not force scroll */
   .ledger.fixed {
@@ -1197,23 +1402,17 @@ pre.code.diff {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
-  .topbar {
-    flex-wrap: wrap;
-    padding: var(--sp-2);
-    gap: var(--sp-2);
-  }
-  .topbar nav {
-    margin-left: 0;
-    width: 100%;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    padding-bottom: 2px;
-  }
-  .topbar nav button {
-    flex: 0 0 auto;
-  }
   .page-head h1 {
     font-size: var(--fs-xl);
+  }
+}
+
+@media (max-width: 520px) {
+  .user-chip .role-tag {
+    display: none;
+  }
+  .topbar .brand {
+    font-size: var(--fs-md);
   }
 }
 

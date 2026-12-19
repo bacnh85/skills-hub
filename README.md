@@ -171,7 +171,22 @@ and applies to both chat and batch jobs.
 |---|---|---|
 | `PORT` | `8787` | listen port |
 | `DB_PATH` | `./data/portal.db` | SQLite file (the whole registry) |
-| `ADMIN_TOKEN` | generated | fixed admin token; otherwise printed once at first boot |
+| `PUBLIC_BASE_URL` | inferred | canonical external URL (required behind TLS proxy for OIDC callbacks) |
+| `TRUST_PROXY` | `false` | honor `x-forwarded-proto` / `x-forwarded-host` from reverse proxy |
+| `ADMIN_TOKEN` | generated | break-glass / CI admin token; otherwise printed once at first boot |
+| `LOCAL_AUTH_ENABLED` | `true` | enable email/password login and first-boot setup |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | — | optional non-interactive bootstrap for the first local admin user |
+| `OIDC_ENABLED` | `false` | enable SSO login via OIDC (Pocket ID, Authentik, Authelia, etc.) |
+| `OIDC_DISPLAY_NAME` | `Pocket ID` | button label shown on the login screen |
+| `OIDC_ISSUER` | — | OIDC issuer URL (e.g. `https://id.example.com`) |
+| `OIDC_CLIENT_ID` | — | OIDC client ID |
+| `OIDC_CLIENT_SECRET` | — | optional (leave blank for Pocket ID Public Client + PKCE) |
+| `OIDC_SCOPES` | `openid profile email groups` | requested scopes (`groups` is required for Pocket ID group claims) |
+| `OIDC_ADMIN_GROUPS` | — | comma-separated IdP groups mapped to `admin` |
+| `OIDC_EDITOR_GROUPS` | — | comma-separated IdP groups mapped to `editor` |
+| `OIDC_DEFAULT_ROLE` | `viewer` | fallback role for SSO users (`viewer` \| `editor` \| `admin`) |
+| `OIDC_AUTO_PROVISION` | `true` | create user records automatically on first SSO login |
+| `ALLOW_LOCAL_INGEST` | `false` | allow admin imports from server-local filesystem paths |
 | `PUBLIC_SKILL_ACCESS` | `false` | allow unauthenticated reads of published skills |
 | `AI_BASE_URL` | — | OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama) |
 | `AI_API_KEY` | — | optional |
@@ -179,9 +194,28 @@ and applies to both chat and batch jobs.
 | `AI_THINKING_LEVEL` | `medium` | `low` \| `medium` \| `high` — sent to the endpoint as `reasoning_effort` unless medium |
 | `GITHUB_TOKEN` | — | raises GitHub API limits and enables private repos |
 
-The AI endpoint can also be set (and live-tested) in the UI under **Settings** —
-values saved there override the env vars without a restart. The admin token can
-be rotated from the same page unless it was fixed via `ADMIN_TOKEN`.
+The AI and SSO/OIDC settings can also be edited (and live-tested) in the UI under
+**Settings** — values saved there override the env vars without a restart. The
+break-glass admin token can be rotated from the same page unless it was fixed via
+`ADMIN_TOKEN`.
+
+## Multi-user & Pocket ID SSO
+
+Skills Hub supports **local email/password accounts** alongside **OIDC SSO**
+(designed for [Pocket ID](https://pocket-id.org/) and compatible with any OIDC
+provider), plus the break-glass `ADMIN_TOKEN` for automation/CI.
+
+- **Roles:**
+  - `admin` — full access (users, settings, audit, approvals, sources, all tokens)
+  - `editor` — publish/edit skills and versions directly, import URLs, private AI chat, own tokens
+  - `viewer` — browse published skills and manage own read-only client tokens
+- **Pocket ID setup:**
+  1. In Pocket ID → **Administration → OIDC Clients → Add OIDC Client**.
+  2. Set **Callback URL** to `https://your-hub.example.com/auth/oidc/callback`.
+  3. Enable **PKCE** (Public Client is supported — no secret required).
+  4. Ensure user groups exist in Pocket ID and configure `OIDC_ADMIN_GROUPS` / `OIDC_EDITOR_GROUPS` (the hub requests the `groups` scope automatically and syncs roles on each login).
+  5. Optional: under **Users → SSO group default assignments**, map groups to default categories/collections so new personal tokens inherit them automatically.
+- **CLI SSO login:** run `skills-hub login --hub https://your-hub.example.com` to sign in via browser and store a personal `ct_…` token in `~/.agents/auth.json` (`0600`). Use `skills-hub whoami` / `skills-hub logout` to inspect or clear it.
 
 ## Security notes
 

@@ -18,10 +18,17 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const mcpJson = (tok) => JSON.stringify({ mcpServers: { "skills-hub": { url: `${location.origin}/mcp`, headers: { Authorization: `Bearer ${tok}` } } } }, null, 2);
 const copyBtn = (text) => el("button", { class: "btn small", onclick: () => { navigator.clipboard.writeText(text); toast("Copied"); } }, "Copy");
 
-const store = {
-  get token() { return localStorage.getItem("sp_token") || ""; },
-  set token(v) { v ? localStorage.setItem("sp_token", v) : localStorage.removeItem("sp_token"); },
-};
+// Session-based auth (HttpOnly cookie); no bearer token stored in localStorage.
+let currentUser = null; // { kind, id, email, display_name, role, groups, has_password }
+let providersCache = null;
+
+function isAdmin() { return currentUser?.role === "admin"; }
+function isEditorOrAdmin() { return currentUser?.role === "admin" || currentUser?.role === "editor"; }
+function safeNextUrl() {
+  const n = new URLSearchParams(location.search).get("next");
+  if (n && n.startsWith("/") && !n.startsWith("//") && !n.includes("\\")) return n;
+  return null;
+}
 
 // theme toggle — the inline <head> script owns first paint; this only flips + persists
 const themeBtn = document.getElementById("theme-toggle");
@@ -35,13 +42,23 @@ themeBtn.addEventListener("click", () =>
 setTheme(document.documentElement.dataset.theme || "light");
 
 async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+    headers["content-type"] = "application/json";
+  }
   const res = await fetch(path, {
+    credentials: "same-origin",
     ...opts,
-    headers: { "content-type": "application/json", authorization: `Bearer ${store.token}`, ...(opts.headers || {}) },
+    headers,
   });
-  if (res.status === 401) { store.token = ""; render(); throw new Error("unauthorized"); }
+  if (res.status === 401 && path !== "/api/me" && !path.startsWith("/auth/")) {
+    currentUser = null;
+    render();
+    throw new Error("unauthorized");
+  }
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   return data;
 }
@@ -75,17 +92,26 @@ function confirmDialog(title, body, confirmLabel = "Confirm") {
   });
 }
 
-const PAGES = [
-  ["dashboard", "Overview"],
-  ["skills", "Skills"],
-  ["pending", "Pending"],
-  ["taxonomy", "Categories"],
-  ["tokens", "Tokens"],
-  ["sources", "Sources"],
-  ["ai", "AI desk"],
-  ["audit", "Audit"],
-  ["settings", "Settings"],
+const ALL_PAGES = [
+  ["dashboard", "Overview", ["admin", "editor", "viewer"]],
+  ["skills", "Skills", ["admin", "editor", "viewer"]],
+  ["pending", "Pending", ["admin"]],
+  ["taxonomy", "Categories", ["admin", "editor", "viewer"]],
+  ["tokens", "Tokens", ["admin", "editor", "viewer"]],
+  ["sources", "Sources", ["admin", "editor"]],
+  ["ai", "AI desk", ["admin", "editor"]],
+  ["users", "Users", ["admin"]],
+  ["audit", "Audit", ["admin"]],
+  ["settings", "Settings", ["admin"]],
 ];
+
+function visiblePages() {
+  const role = currentUser?.role || "viewer";
+  return ALL_PAGES.filter(([, , roles]) => roles.includes(role)).map(([id, label]) => [
+    id,
+    id === "tokens" && role !== "admin" ? "My Tokens" : label,
+  ]);
+}
 
 function pill(status) {
   const cls = ["published", "pending", "draft", "deprecated", "flag"].includes(status) ? status : "draft";
@@ -156,21 +182,105 @@ function modeForPath(path) {
            ".yaml": "yaml", ".yml": "yaml", ".html": "htmlmixed", ".css": "text/css", ".xml": "xml" }[ext] || "text/plain";
 }
 
+async function signOut() {
+  try {
+    const r = await api("/auth/logout", { method: "POST", body: "{}" });
+    currentUser = null;
+    state.page = "dashboard";
+    state.skill = null;
+    state.token = null;
+    state.editor = null;
+    providersCache = null;
+    if (r?.end_session_url) toast("Signed out");
+    render();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function openAccountModal() {
+  if (!currentUser) return;
+  const close = () => backdrop.remove();
+  const kids = [
+    el("div", { class: "modal-head" },
+      el("h2", { style: "margin:0" }, "Account"),
+      el("button", { class: "btn small", onclick: close }, "Close")),
+    el("dl", { class: "kv", style: "margin:12px 0 16px" },
+      el("dt", {}, "Name"), el("dd", {}, currentUser.display_name || "—"),
+      el("dt", {}, "Email"), el("dd", {}, currentUser.email || "(break-glass admin token)"),
+      el("dt", {}, "Role"), el("dd", {}, pill(currentUser.role === "admin" ? "published" : currentUser.role === "editor" ? "pending" : "draft")),
+      el("dt", {}, "Groups"), el("dd", {}, currentUser.groups?.length ? currentUser.groups.join(", ") : "—")),
+  ];
+  if (currentUser.kind === "user") {
+    const curPw = el("input", { type: "password", autocomplete: "current-password", placeholder: "Current password" });
+    const newPw = el("input", { type: "password", autocomplete: "new-password", placeholder: "New password (min 8 chars)" });
+    const revokeOthers = el("input", { type: "checkbox" });
+    const savePw = async () => {
+      try {
+        await api("/api/me/password", {
+          method: "PUT",
+          body: JSON.stringify({
+            ...(currentUser.has_password ? { current_password: curPw.value } : {}),
+            new_password: newPw.value,
+            revoke_other_sessions: revokeOthers.checked,
+          }),
+        });
+        currentUser.has_password = true;
+        toast("Password updated");
+        close();
+      } catch (e) { toast(e.message, true); }
+    };
+    kids.push(
+      el("h3", { style: "margin:16px 0 8px" }, currentUser.has_password ? "Change password" : "Set a local password"),
+      ...(currentUser.has_password ? [el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Current password"), curPw))] : []),
+      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New password"), newPw)),
+      el("div", { class: "checkline", style: "margin-bottom:12px" }, el("label", {}, revokeOthers, "Sign out other devices")),
+      el("div", { style: "display:flex;gap:8px;justify-content:flex-end" },
+        el("button", { class: "btn", onclick: close }, "Cancel"),
+        el("button", { class: "btn primary", onclick: savePw }, "Update password")),
+    );
+  }
+  const backdrop = el("div", { class: "backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
+    el("div", { class: "modal", role: "dialog", "aria-modal": "true" }, ...kids));
+  document.body.append(backdrop);
+}
+
 function render() {
   const nav = $("#nav");
+  const badge = $("#user-badge");
   nav.replaceChildren();
-  if (!store.token) {
-    nav.append(el("button", { onclick: () => { store.token = ""; render(); } }, "Sign out"));
-  } else {
-    for (const [id, label] of PAGES) {
+  if (badge) badge.replaceChildren();
+  if (currentUser) {
+    const pages = visiblePages();
+    if (!pages.some(([id]) => id === state.page)) state.page = "dashboard";
+    for (const [id, label] of pages) {
       nav.append(el("button", { "aria-current": state.page === id ? "page" : null, onclick: () => go(id) }, label));
     }
-    nav.append(el("button", { onclick: () => { store.token = ""; state.page = "dashboard"; render(); } }, "Sign out"));
+    if (badge) {
+      badge.append(
+        el("button", { class: "user-chip", type: "button", title: "Account settings", onclick: openAccountModal },
+          el("span", {}, currentUser.display_name || currentUser.email || "admin"),
+          el("span", { class: "role-tag" }, currentUser.role)),
+        el("button", { class: "tb-btn", type: "button", onclick: signOut }, "Sign out"),
+      );
+    }
   }
   const app = $("#app");
-  if (!store.token) return renderLogin(app);
+  if (!currentUser) return renderLogin(app);
   if (state.editor) return viewEditor(app);
-  const view = { dashboard: viewDashboard, skills: viewSkills, pending: viewPending, taxonomy: viewTaxonomy, tokens: viewTokens, sources: viewSources, ai: viewAi, audit: viewAudit, settings: viewSettings }[state.page] || viewDashboard;
+  const views = {
+    dashboard: viewDashboard,
+    skills: viewSkills,
+    pending: viewPending,
+    taxonomy: viewTaxonomy,
+    tokens: viewTokens,
+    sources: viewSources,
+    ai: viewAi,
+    users: viewUsers,
+    audit: viewAudit,
+    settings: viewSettings,
+  };
+  const view = views[state.page] || viewDashboard;
   view(app);
 }
 
@@ -388,54 +498,150 @@ function go(page) {
   render();
 }
 
-function renderLogin(app) {
-  const input = el("input", { type: "password", placeholder: "sk_…", autocomplete: "off" });
-  const submit = async () => {
-    store.token = input.value.trim();
-    try { await api("/api/stats"); render(); }
-    catch { toast("That token was not accepted.", true); render(); }
+async function renderLogin(app) {
+  app.replaceChildren(el("div", { class: "empty" }, "Checking sign-in options…"));
+  try {
+    providersCache = providersCache || (await api("/auth/providers"));
+  } catch (e) {
+    app.replaceChildren(errorPanel(e));
+    return;
+  }
+  const providers = providersCache;
+  const authError = new URLSearchParams(location.search).get("auth_error");
+  const nextUrl = safeNextUrl();
+  const afterLogin = (user) => {
+    currentUser = user;
+    if (nextUrl) {
+      location.href = nextUrl;
+      return;
+    }
+    if (authError) history.replaceState(null, "", location.pathname + location.hash);
+    render();
   };
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-  app.replaceChildren(
-    el("div", { class: "page-head" }, el("h1", {}, "Sign in")),
-    el("div", { class: "panel", style: "max-width:520px" },
-      el("p", { class: "muted", style: "margin-top:0" }, "Paste the admin token printed on first boot, or the token in your ADMIN_TOKEN environment variable."),
-      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Admin token"), input)),
-      el("button", { class: "btn primary", onclick: submit }, "Open the catalog"),
-    ),
+
+  const parts = [];
+  if (authError) {
+    parts.push(el("div", { class: "error-banner", style: "margin-bottom:16px" }, authError));
+  }
+
+  // First-boot local admin setup
+  if (providers.setup_required && providers.local_auth_enabled) {
+    const emailIn = el("input", { type: "email", placeholder: "admin@example.com", autocomplete: "email" });
+    const nameIn = el("input", { type: "text", placeholder: "Admin", autocomplete: "name" });
+    const pwIn = el("input", { type: "password", placeholder: "At least 8 characters", autocomplete: "new-password" });
+    const submitSetup = async () => {
+      try {
+        const user = await api("/auth/setup", {
+          method: "POST",
+          body: JSON.stringify({ email: emailIn.value.trim(), display_name: nameIn.value.trim() || "Admin", password: pwIn.value }),
+        });
+        providersCache = null;
+        toast("Admin account created");
+        afterLogin(user);
+      } catch (e) { toast(e.message, true); }
+    };
+    pwIn.addEventListener("keydown", (e) => { if (e.key === "Enter") submitSetup(); });
+    parts.push(
+      el("p", { class: "muted", style: "margin-top:0" }, "No user accounts exist yet. Create the first local admin account, or sign in with SSO below."),
+      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Admin email"), emailIn)),
+      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Display name"), nameIn)),
+      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Password"), pwIn)),
+      el("button", { class: "btn primary", style: "width:100%;justify-content:center", onclick: submitSetup }, "Create admin account"),
+    );
+    if (providers.oidc?.enabled) {
+      const ssoHref = nextUrl ? `/auth/oidc/login?next=${encodeURIComponent(nextUrl)}` : "/auth/oidc/login";
+      parts.push(
+        el("div", { class: "auth-divider" }, "or"),
+        el("a", { class: "btn", style: "width:100%;justify-content:center", href: ssoHref }, `Sign in with ${providers.oidc.display_name}`),
+      );
+    }
+  } else {
+    if (providers.oidc?.enabled) {
+      const ssoHref = nextUrl ? `/auth/oidc/login?next=${encodeURIComponent(nextUrl)}` : "/auth/oidc/login";
+      parts.push(
+        el("a", { class: "btn primary", style: "width:100%;justify-content:center;padding:12px 16px", href: ssoHref }, `Sign in with ${providers.oidc.display_name}`),
+      );
+      if (providers.local_auth_enabled) {
+        parts.push(el("div", { class: "auth-divider" }, "or sign in with email"));
+      }
+    }
+    if (providers.local_auth_enabled) {
+      const emailIn = el("input", { type: "email", placeholder: "you@example.com", autocomplete: "email" });
+      const pwIn = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password" });
+      const submitLocal = async () => {
+        try {
+          const user = await api("/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ email: emailIn.value.trim(), password: pwIn.value }),
+          });
+          afterLogin(user);
+        } catch (e) { toast(e.message, true); }
+      };
+      pwIn.addEventListener("keydown", (e) => { if (e.key === "Enter") submitLocal(); });
+      parts.push(
+        el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Email"), emailIn)),
+        el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Password"), pwIn)),
+        el("button", { class: providers.oidc?.enabled ? "btn" : "btn primary", style: "width:100%;justify-content:center", onclick: submitLocal }, "Sign in"),
+      );
+    }
+  }
+
+  // Break-glass admin token collapsible panel
+  const tokIn = el("input", { type: "password", placeholder: "sk_…", autocomplete: "off" });
+  const submitToken = async () => {
+    try {
+      const user = await api("/auth/admin-token", { method: "POST", body: JSON.stringify({ token: tokIn.value.trim() }) });
+      afterLogin(user);
+    } catch (e) { toast(e.message || "That token was not accepted.", true); }
+  };
+  tokIn.addEventListener("keydown", (e) => { if (e.key === "Enter") submitToken(); });
+  parts.push(
+    el("details", { class: "auth-advanced" },
+      el("summary", {}, "Break-glass admin token"),
+      el("p", { class: "muted", style: "font-size:0.8125rem;margin:8px 0 10px" }, "Use the admin token printed on first boot or set in ADMIN_TOKEN."),
+      el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Admin token"), tokIn)),
+      el("button", { class: "btn small", onclick: submitToken }, "Open with admin token")),
   );
-  input.focus();
+
+  app.replaceChildren(
+    el("div", { class: "page-head" }, el("h1", {}, providers.setup_required ? "Initial setup" : "Sign in")),
+    el("div", { class: "panel", style: "max-width:480px" }, ...parts),
+  );
 }
 
 // ---------- dashboard ----------
 async function viewDashboard(app) {
   app.replaceChildren(el("div", { class: "empty" }, "Reading the catalog…"));
   try {
-    const [stats, audit, usage] = await Promise.all([api("/api/stats"), api("/api/audit?limit=8"), api("/api/usage?limit=6")]);
+    const [stats, usage] = await Promise.all([api("/api/stats"), api("/api/usage?limit=6")]);
+    const audit = isAdmin() ? await api("/api/audit?limit=8") : [];
     const cards = Object.entries({
-      "skills": stats.skills, "published": stats.published, "pending versions": stats.pending_versions,
-      "categories": stats.categories, "collections": stats.collections, "live tokens": stats.tokens,
+      "skills": stats.skills, "published": stats.published,
+      ...(isAdmin() ? { "pending versions": stats.pending_versions } : {}),
+      "categories": stats.categories, "collections": stats.collections,
+      [isAdmin() ? "live tokens" : "my tokens"]: stats.tokens,
+      ...(isAdmin() ? { "users": stats.users } : {}),
     }).map(([k, v]) => el("div", { class: "stat" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v)));
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Overview"), el("span", { class: "count" }, "the catalog at a glance")),
       el("div", { class: "grid-stats" }, cards),
-      el("div", { class: "split" },
-        el("div", { class: "panel" }, el("h2", {}, "Recent activity"),
+      el("div", { class: isAdmin() ? "split" : "" },
+        ...(isAdmin() ? [el("div", { class: "panel" }, el("h2", {}, "Recent activity"),
           audit.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "Nothing recorded yet"), "Actions appear here as you publish, assign and approve.") :
-          el("table", { class: "ledger" }, el("tbody", {}, ...audit.map((a, i) => el("tr", { class: "row" },
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger" }, el("tbody", {}, ...audit.map((a, i) => el("tr", { class: "row" },
             el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
             el("td", { class: "mono" }, a.action),
-            el("td", { class: "muted" }, `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
+            el("td", { class: "muted" }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
             el("td", { class: "num right" }, a.ts),
-          ))))),
+          ))))))] : []),
         el("div", { class: "panel" }, el("h2", {}, "Most loaded skills"),
           usage.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No agent reads yet"), "Connect a client token over MCP and the skills it loads show up here.") :
-          el("table", { class: "ledger" }, el("tbody", {}, ...usage.map((u, i) => el("tr", { class: "row" },
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger" }, el("tbody", {}, ...usage.map((u, i) => el("tr", { class: "row" },
             el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
             el("td", { class: "name" }, u.skill_name),
             el("td", { class: "num" }, u.skill_version || "—"),
             el("td", { class: "num right" }, u.n === 1 ? "1 load" : `${u.n} loads`),
-          ))))),
+          )))))),
       ),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -586,14 +792,14 @@ async function viewSkills(app) {
 
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Skills"), el("span", { class: "count" }, `${skills.length} records`),
-        el("div", { class: "actions" }, deleteBtn, selCount, el("button", { class: "btn primary", onclick: () => newSkillDialog(cats) }, "New skill"))),
+        el("div", { class: "actions" }, ...(isEditorOrAdmin() ? [deleteBtn, selCount, el("button", { class: "btn primary", onclick: () => newSkillDialog(cats) }, "New skill")] : []))),
       el("div", { class: "split-menu" },
         menu,
         el("div", {},
           el("div", { class: "toolbar" }, search, statusFilter),
-          el("table", { class: "ledger" },
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
             el("thead", {}, el("tr", {}, el("th", { class: "cell-check" }), el("th", {}, "Skill"), el("th", { class: "col-desc" }, "Tags"), el("th", {}, "Version"), el("th", {}, "Status"), el("th", { class: "right" }, "Updated"), el("th", {}, ""))),
-            tableBody))),
+            tableBody)))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -638,17 +844,17 @@ async function viewSkillDetail(app, name) {
   try {
     const s = await api(`/api/skills/${encodeURIComponent(name)}`);
     const cats = await api("/api/categories");
-    const catSel = el("select", {}, el("option", { value: "" }, "uncategorized"), ...cats.map((c) => el("option", { value: c.id, selected: c.id === s.category_id }, c.name)));
+    const catSel = el("select", isEditorOrAdmin() ? {} : { disabled: true }, el("option", { value: "" }, "uncategorized"), ...cats.map((c) => el("option", { value: c.id, selected: c.id === s.category_id }, c.name)));
     catSel.addEventListener("change", async () => {
       await api(`/api/skills/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify({ category_id: catSel.value ? Number(catSel.value) : null }) });
       toast("Category updated"); render();
     });
-    const statusSel = el("select", {}, ...["draft", "published", "deprecated"].map((st) => el("option", { value: st, selected: st === s.status }, st)));
+    const statusSel = el("select", isEditorOrAdmin() ? {} : { disabled: true }, ...["draft", "published", "deprecated"].map((st) => el("option", { value: st, selected: st === s.status }, st)));
     statusSel.addEventListener("change", async () => {
       await api(`/api/skills/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify({ status: statusSel.value }) });
       toast("Status updated"); render();
     });
-    const tagsIn = el("input", { type: "text", value: (s.tags || []).join(", "), placeholder: "pdf, reporting" });
+    const tagsIn = el("input", { type: "text", value: (s.tags || []).join(", "), placeholder: "pdf, reporting", ...(isEditorOrAdmin() ? {} : { disabled: true }) });
     const saveTags = async () => {
       await api(`/api/skills/${encodeURIComponent(name)}`, { method: "PATCH", body: JSON.stringify({ tags: tagsIn.value.split(",").map((t) => t.trim()).filter(Boolean) }) });
       toast("Tags saved");
@@ -662,7 +868,7 @@ async function viewSkillDetail(app, name) {
       el("td", { class: "num" }, `lint ${v.lint_score}`),
       el("td", { class: "muted" }, v.author_kind),
       el("td", { class: "right" },
-        v.status === "pending" ? el("span", { style: "display:flex;gap:4px;justify-content:flex-end" },
+        v.status === "pending" && isAdmin() ? el("span", { style: "display:flex;gap:4px;justify-content:flex-end" },
           el("button", { class: "btn small primary", onclick: async () => { await api(`/api/versions/${v.id}/approve`, { method: "POST", body: "{}" }); toast(`Approved ${v.semver}`); render(); } }, "Approve"),
           el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${v.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${v.semver}`); render(); } }, "Reject"),
         ) : v.id === s.current_version_id ? el("span", { class: "pill published" }, "current") : "")));
@@ -672,7 +878,7 @@ async function viewSkillDetail(app, name) {
         el("h1", { class: "mono", style: "font-size:1.5625rem" }, s.name),
         pill(s.status),
         el("div", { class: "actions" },
-          el("button", { class: "btn primary", onclick: () => { state.editor = { skill: name }; render(); } }, "Edit"),
+          isEditorOrAdmin() ? el("button", { class: "btn primary", onclick: () => { state.editor = { skill: name }; render(); } }, "Edit") : null,
           el("button", { class: "btn", onclick: () => go("skills") }, "Back to skills"))),
     ];
     const draft = s.current ? loadDraft(name, s.current_version_id) : null;
@@ -701,14 +907,14 @@ async function viewSkillDetail(app, name) {
             el("dt", {}, "Created"), el("dd", {}, s.created_at),
             el("dt", {}, "Updated"), el("dd", {}, s.updated_at)),
           el("div", { class: "form-row", style: "margin-top:24px" }, el("div", {}, el("label", {}, "Category"), catSel)),
-          el("div", { class: "form-row" }, el("div", { class: "tagline" }, el("label", {}, "Tags"), tagsIn, el("button", { class: "btn small", onclick: saveTags }, "Save"))),
+          el("div", { class: "form-row" }, el("div", { class: "tagline" }, el("label", {}, "Tags"), tagsIn, isEditorOrAdmin() ? el("button", { class: "btn small", onclick: saveTags }, "Save") : null)),
           el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Status"), statusSel)),
         ),
         el("div", { class: "panel" },
           el("h2", {}, "Versions"),
-          el("table", { class: "ledger" },
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Version"), el("th", {}, "State"), el("th", {}, "Lint"), el("th", {}, "Author"), el("th", {}))),
-            el("tbody", {}, ...versionRows))),
+            el("tbody", {}, ...versionRows)))),
       ),
     );
     if (s.current) {
@@ -774,7 +980,7 @@ async function viewPending(app) {
       el("div", { class: "page-head" }, el("h1", {}, "Pending approval"), el("span", { class: "count" }, `${rows.length} waiting`)),
       rows.length === 0
         ? el("div", { class: "panel" }, el("div", { class: "empty" }, el("strong", {}, "Queue is clear"), "Versions written by client tokens land here before agents can see them."))
-        : el("table", { class: "ledger" },
+        : el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", {}, "Author token"), el("th", {}, "Lint"), el("th", { class: "right" }, "Actions"))),
             el("tbody", {}, ...rows.map((r, i) => el("tr", {},
               el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
@@ -782,9 +988,9 @@ async function viewPending(app) {
               el("td", { class: "num" }, r.semver),
               el("td", { class: "muted" }, r.token_name || "—"),
               el("td", { class: "num" }, String(r.lint_score)),
-              el("td", { class: "right", style: "display:flex;gap:4px;justify-content:flex-end" },
+              el("td", { class: "right" }, el("div", { class: "row-actions" },
                 el("button", { class: "btn small primary", onclick: async () => { await api(`/api/versions/${r.id}/approve`, { method: "POST", body: "{}" }); toast(`Approved ${r.skill} ${r.semver}`); render(); } }, "Approve"),
-                el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${r.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${r.skill} ${r.semver}`); render(); } }, "Reject")))))));
+                el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${r.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${r.skill} ${r.semver}`); render(); } }, "Reject")))))))));
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
 
@@ -848,7 +1054,7 @@ async function viewTaxonomy(app) {
       el("div", { class: "panel" },
         el("h2", {}, "Categories"),
         el("p", { class: "muted", style: "margin:4px 0 16px" }, "The filing system — every skill sits in exactly one category. Assigning a category to a token grants all of its skills."),
-        el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New category"), catName), el("button", { class: "btn primary", onclick: addCat }, "Add")),
+        isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New category"), catName), el("button", { class: "btn primary", onclick: addCat }, "Add")) : null,
         cats.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No categories yet"), "Add one above, or let the AI desk sort skills for you.") :
         el("table", { class: "ledger fixed" },
           el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Category"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
@@ -856,14 +1062,14 @@ async function viewTaxonomy(app) {
       el("div", { class: "split" },
         el("div", { class: "panel" }, el("h2", {}, "Collections"),
           el("p", { class: "muted", style: "margin:4px 0 16px" }, "Named bundles across categories — assign a whole pack to a token as one unit, or serve it as a single .tgz archive."),
-          el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New collection"), colName), el("button", { class: "btn primary", onclick: addCol }, "Add")),
+          isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New collection"), colName), el("button", { class: "btn primary", onclick: addCol }, "Add")) : null,
           cols.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No collections yet"), "A collection is a named bundle of skills you assign as one unit.") :
           el("table", { class: "ledger fixed" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Collection"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
             el("tbody", {}, ...cols.map(colRow)))),
         el("div", { class: "panel" }, el("h2", {}, "Tags"),
           el("p", { class: "muted", style: "margin:4px 0 16px" }, "Cross-cutting labels — a skill can carry many, and agents can search by them over MCP."),
-          el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New tag"), tagName), el("button", { class: "btn primary", onclick: addTag }, "Add")),
+          isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New tag"), tagName), el("button", { class: "btn primary", onclick: addTag }, "Add")) : null,
           tags.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tags yet"), "Tags like pdf or onboarding cut across categories.") :
           el("table", { class: "ledger fixed" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Tag"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
@@ -879,18 +1085,22 @@ async function viewTokens(app) {
     const [tokens, cats, cols, skills] = await Promise.all([api("/api/tokens"), api("/api/categories"), api("/api/collections"), api("/api/skills")]);
     const name = el("input", { type: "text", placeholder: "proj-alpha" });
     const writeScope = el("input", { type: "checkbox" });
+    const expDays = el("input", { type: "number", placeholder: "never", min: "1", max: "3650" });
     const created = el("div");
     const create = async () => {
       try {
-        const r = await api("/api/tokens", { method: "POST", body: JSON.stringify({ name: name.value.trim(), scopes: writeScope.checked ? ["skills:read", "skills:write"] : ["skills:read"] }) });
+        const scopes = isEditorOrAdmin() && writeScope.checked ? ["skills:read", "skills:write"] : ["skills:read"];
+        const expires_in_days = expDays.value ? Number(expDays.value) : null;
+        const r = await api("/api/tokens", { method: "POST", body: JSON.stringify({ name: name.value.trim(), scopes, ...(expires_in_days ? { expires_in_days } : {}) }) });
         created.replaceChildren(el("div", { class: "notice" },
           el("strong", {}, "Token created — copy it now, it is shown once."),
+          r.expires_at ? el("div", { class: "muted", style: "font-size:0.8125rem;margin-top:4px" }, `Expires: ${r.expires_at}`) : null,
           el("pre", { class: "code", style: "margin-top:8px" }, r.token),
           el("div", { class: "snippet", style: "margin-top:8px" },
-            el("label", {}, "mcp.json — ready to paste"),
-            el("pre", { class: "code" }, mcpJson(r.token)),
-            copyBtn(mcpJson(r.token)))));
+            el("div", { class: "snippet-head" }, el("label", {}, "mcp.json — ready to paste"), copyBtn(mcpJson(r.token))),
+            el("pre", { class: "code" }, mcpJson(r.token)))));
         name.value = "";
+        expDays.value = "";
         const fresh = await api("/api/tokens");
         tableBody.replaceChildren(...tokenRows(fresh));
       } catch (e) { toast(e.message, true); }
@@ -898,25 +1108,28 @@ async function viewTokens(app) {
     const tokenRows = (list) => list.map((t, i) => el("tr", { class: "row", tabindex: "0", onclick: () => { state.token = t.id; render(); }, onkeydown: (e) => { if (e.key === "Enter") { state.token = t.id; render(); } } },
       el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
       el("td", { class: "name" }, t.name),
+      isAdmin() ? el("td", { class: "muted" }, t.owner_email || "—") : null,
       el("td", { class: "num" }, t.prefix + "…"),
       el("td", { class: "num" }, t.scopes.join(" + ")),
       el("td", {}, t.revoked_at ? el("span", { class: "pill deprecated" }, "revoked") : el("span", { class: "pill published" }, "active")),
-      el("td", { class: "num right" }, t.last_used_at || "never")));
+      el("td", { class: "num right" }, t.expires_at ? `exp ${t.expires_at.slice(0, 10)}` : (t.last_used_at || "never"))));
     const tableBody = el("tbody", {}, ...tokenRows(tokens));
 
     app.replaceChildren(
-      el("div", { class: "page-head" }, el("h1", {}, "Client tokens"), el("span", { class: "count" }, `${tokens.length} issued`)),
+      el("div", { class: "page-head" }, el("h1", {}, isAdmin() ? "Client tokens" : "My tokens"), el("span", { class: "count" }, `${tokens.length} issued`)),
       el("div", { class: "panel" },
         el("h2", {}, "Issue a token"),
-        el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Client name"), name),
-          el("div", { class: "checkline", style: "flex:0 0 auto" }, el("label", {}, writeScope, "allow writing skills")),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Client name"), name),
+          el("div", { style: "flex:0 0 130px" }, el("label", {}, "Expires (days)"), expDays),
+          isEditorOrAdmin() ? el("div", { class: "checkline", style: "flex:0 0 auto" }, el("label", {}, writeScope, "allow writing skills")) : null,
           el("button", { class: "btn primary", onclick: create }, "Issue")),
         created),
-      el("div", { class: "panel" }, el("h2", {}, "Issued"),
-        tokens.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tokens yet"), "Issue one per project or machine, then assign what it may see.") :
-        el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Client"), el("th", {}, "Prefix"), el("th", {}, "Scopes"), el("th", {}, "State"), el("th", { class: "right" }, "Last used"))),
-          tableBody)),
+        el("div", { class: "panel" }, el("h2", {}, "Issued"),
+          tokens.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tokens yet"), "Issue one per project or machine, then assign what it may see.") :
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Client"), isAdmin() ? el("th", {}, "Owner") : null, el("th", {}, "Prefix"), el("th", {}, "Scopes"), el("th", {}, "State"), el("th", { class: "right" }, "Expires / Last used"))),
+            tableBody))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -1011,17 +1224,14 @@ async function viewTokenDetail(app, tokenId) {
         el("h2", {}, "Connect an agent"),
         el("p", { class: "muted", style: "margin-top:0" }, "The token value is only shown at creation. If it is lost, revoke this token and issue a new one."),
         el("div", { class: "snippet", style: "margin-bottom:16px" },
-          el("label", {}, "mcp.json (token masked — full value is only shown at creation)"),
-          el("pre", { class: "code" }, mcpJson(tok.prefix + "…")),
-          copyBtn(mcpJson(tok.prefix + "…"))),
+          el("div", { class: "snippet-head" }, el("label", {}, "mcp.json (token masked — full value is only shown at creation)"), copyBtn(mcpJson(tok.prefix + "…"))),
+          el("pre", { class: "code" }, mcpJson(tok.prefix + "…"))),
         el("div", { class: "snippet", style: "margin-bottom:16px" },
-          el("label", {}, "Claude Code / pi CLI"),
-          el("pre", { class: "code" }, `claude mcp add skills-hub --transport http \\\n  --header "Authorization: Bearer ${tok.prefix}…" \\\n  ${location.origin}/mcp`),
-          copyBtn(`claude mcp add skills-hub --transport http --header "Authorization: Bearer ${tok.prefix}…" ${location.origin}/mcp`)),
+          el("div", { class: "snippet-head" }, el("label", {}, "Claude Code / pi CLI"), copyBtn(`claude mcp add skills-hub --transport http --header "Authorization: Bearer ${tok.prefix}…" ${location.origin}/mcp`)),
+          el("pre", { class: "code" }, `claude mcp add skills-hub --transport http \\\n  --header "Authorization: Bearer ${tok.prefix}…" \\\n  ${location.origin}/mcp`)),
         el("div", { class: "snippet" },
-          el("label", {}, "npx skills (direct install)"),
-          el("pre", { class: "code" }, `npx skills add ${location.origin}/s/<skill-name>.tgz`),
-          copyBtn(`npx skills add ${location.origin}/s/<skill-name>.tgz`)),
+          el("div", { class: "snippet-head" }, el("label", {}, "npx skills (direct install)"), copyBtn(`npx skills add ${location.origin}/s/<skill-name>.tgz`)),
+          el("pre", { class: "code" }, `npx skills add ${location.origin}/s/<skill-name>.tgz`)),
         tok.revoked_at
           ? el("button", { class: "btn danger", style: "margin-top:16px", onclick: purge }, "Delete permanently")
           : el("button", { class: "btn danger", style: "margin-top:16px", onclick: revoke }, "Revoke this token"),
@@ -1098,9 +1308,9 @@ async function viewSources(app) {
       el("td", { class: "num" }, s.kind),
       el("td", { class: "num" }, s.auto_refresh_hours ? `${s.auto_refresh_hours}h` : "manual"),
       el("td", { class: "num" }, s.last_status || "never run"),
-      el("td", { class: "right", style: "display:flex;gap:4px;justify-content:flex-end" },
+      el("td", { class: "right" }, el("div", { class: "row-actions" },
         el("button", { class: "btn small", onclick: async () => { try { await api(`/api/sources/${s.id}/run`, { method: "POST", body: "{}" }); toast("Imported"); render(); } catch (e) { toast(e.message, true); } } }, "Run now"),
-        el("button", { class: "btn small danger", onclick: async () => { await api(`/api/sources/${s.id}`, { method: "DELETE" }); toast("Removed"); render(); } }, "Remove"))));
+        el("button", { class: "btn small danger", onclick: async () => { await api(`/api/sources/${s.id}`, { method: "DELETE" }); toast("Removed"); render(); } }, "Remove")))));
     const body = el("tbody", {}, ...sourceRows(sources));
 
     app.replaceChildren(
@@ -1116,9 +1326,9 @@ async function viewSources(app) {
         report),
       el("div", { class: "panel" }, el("h2", {}, "Recurring sources"),
         sources.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No saved sources"), "Save a repo as a source to re-import it on a schedule.") :
-        el("table", { class: "ledger" },
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
           el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Source"), el("th", {}, "Kind"), el("th", {}, "Refresh"), el("th", {}, "Last run"), el("th", { class: "right" }, "Actions"))),
-          body)),
+          body))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -1449,6 +1659,148 @@ function renderJobResult(job) {
   return panel;
 }
 
+// ---------- users & group default assignments (admin) ----------
+async function viewUsers(app) {
+  app.replaceChildren(el("div", { class: "empty" }, "Reading users…"));
+  try {
+    const [users, groupAssigns, cats, cols, skills] = await Promise.all([
+      api("/api/users"),
+      api("/api/group-assignments"),
+      api("/api/categories"),
+      api("/api/collections"),
+      api("/api/skills"),
+    ]);
+
+    const emailIn = el("input", { type: "email", placeholder: "alice@example.com" });
+    const nameIn = el("input", { type: "text", placeholder: "Alice" });
+    const roleIn = el("select", {}, ...["viewer", "editor", "admin"].map((r) => el("option", { value: r }, r)));
+    const pwIn = el("input", { type: "password", placeholder: "optional (blank = SSO only)" });
+    const createUser = async () => {
+      try {
+        await api("/api/users", {
+          method: "POST",
+          body: JSON.stringify({
+            email: emailIn.value.trim(),
+            display_name: nameIn.value.trim() || emailIn.value.trim(),
+            role: roleIn.value,
+            ...(pwIn.value ? { password: pwIn.value } : {}),
+          }),
+        });
+        toast("User created");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+
+    const userRows = users.map((u, i) => {
+      const roleSel = el("select", { "aria-label": `Role for ${u.email}` },
+        ...["viewer", "editor", "admin"].map((r) => el("option", { value: r, selected: u.role === r }, r)));
+      roleSel.addEventListener("change", async () => {
+        try {
+          await api(`/api/users/${u.id}`, { method: "PATCH", body: JSON.stringify({ role: roleSel.value }) });
+          toast(`Updated role for ${u.email}`);
+          render();
+        } catch (e) { toast(e.message, true); roleSel.value = u.role; }
+      });
+      const authBadges = el("div", { class: "chips" },
+        u.oidc_linked ? el("span", { class: "pill published" }, "SSO") : null,
+        u.has_password ? el("span", { class: "pill draft" }, "local") : null,
+        !u.oidc_linked && !u.has_password ? el("span", { class: "pill pending" }, "pending SSO") : null);
+      const toggleDisabled = async () => {
+        try {
+          await api(`/api/users/${u.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !u.disabled_at }) });
+          toast(u.disabled_at ? `Enabled ${u.email}` : `Disabled ${u.email}`);
+          render();
+        } catch (e) { toast(e.message, true); }
+      };
+      const revokeSess = async () => {
+        try {
+          await api(`/api/users/${u.id}/revoke-sessions`, { method: "POST", body: "{}" });
+          toast(`Revoked sessions for ${u.email}`);
+        } catch (e) { toast(e.message, true); }
+      };
+      const delUser = async () => {
+        if (!(await confirmDialog(`Delete user '${u.email}'?`, "Their sessions are revoked and personal tokens are unlinked (or remain valid until revoked). This cannot be undone.", "Delete user"))) return;
+        try {
+          await api(`/api/users/${u.id}`, { method: "DELETE", body: "{}" });
+          toast(`Deleted ${u.email}`);
+          render();
+        } catch (e) { toast(e.message, true); }
+      };
+      return el("tr", {},
+        el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
+        el("td", { class: "name-cell" }, el("span", { class: "name" }, u.display_name), el("span", { class: "row-desc" }, u.email)),
+        el("td", {}, roleSel),
+        el("td", {}, authBadges),
+        el("td", { class: "col-desc" }, u.groups?.length ? tagChips(u.groups) : el("span", { class: "muted" }, "—")),
+        el("td", {}, u.disabled_at ? el("span", { class: "pill deprecated" }, "disabled") : el("span", { class: "pill published" }, "active")),
+        el("td", { class: "num" }, u.last_login_at ? u.last_login_at.slice(0, 16) : "never"),
+        el("td", { class: "right" }, el("div", { class: "row-actions" },
+          el("button", { class: "btn small", onclick: revokeSess, title: "Sign out all sessions" }, "Revoke"),
+          el("button", { class: "btn small", onclick: toggleDisabled }, u.disabled_at ? "Enable" : "Disable"),
+          el("button", { class: "btn small danger", onclick: delUser }, "Delete"))));
+    });
+
+    // OIDC Group Default Assignments
+    const gNameIn = el("input", { type: "text", placeholder: "engineering" });
+    const gKind = el("select", {}, el("option", { value: "category" }, "category"), el("option", { value: "collection" }, "collection"), el("option", { value: "skill" }, "skill"));
+    const gTarget = el("select");
+    const gPin = el("select", {}, el("option", { value: "latest" }, "latest"), el("option", { value: "major:1" }, "pin major 1"), el("option", { value: "major:2" }, "pin major 2"));
+    const fillGTargets = () => {
+      const opts = gKind.value === "category" ? cats.map((c) => [c.id, c.name]) : gKind.value === "collection" ? cols.map((c) => [c.id, c.name]) : skills.map((s) => [s.id, s.name]);
+      gTarget.replaceChildren(...opts.map(([id, label]) => el("option", { value: id }, label)));
+    };
+    fillGTargets();
+    gKind.addEventListener("change", fillGTargets);
+    const addGroupAssign = async () => {
+      try {
+        await api("/api/group-assignments", {
+          method: "PUT",
+          body: JSON.stringify({ group_name: gNameIn.value.trim(), kind: gKind.value, target_id: Number(gTarget.value), pin: gPin.value }),
+        });
+        toast("Group default assignment saved");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+
+    app.replaceChildren(
+      el("div", { class: "page-head" }, el("h1", {}, "Users"), el("span", { class: "count" }, `${users.length} accounts`)),
+      el("div", { class: "panel" },
+        el("h2", {}, "Add user"),
+        el("p", { class: "muted", style: "margin:4px 0 12px" }, "Leave password blank to pre-provision an SSO-only account (it links automatically on first Pocket ID login with matching verified email)."),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Email"), emailIn),
+          el("div", {}, el("label", {}, "Display name"), nameIn),
+          el("div", { style: "flex:0 0 120px" }, el("label", {}, "Role"), roleIn),
+          el("div", {}, el("label", {}, "Password (optional)"), pwIn),
+          el("button", { class: "btn primary", onclick: createUser }, "Add user"))),
+      el("div", { class: "panel" },
+        el("h2", {}, "Accounts"),
+        users.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No user accounts yet"), "Create one above or sign in with Pocket ID SSO.") :
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
+          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "User"), el("th", {}, "Role"), el("th", {}, "Auth"), el("th", {}, "Groups"), el("th", {}, "Status"), el("th", {}, "Last login"), el("th", { class: "right" }, "Actions"))),
+          el("tbody", {}, ...userRows)))),
+      el("div", { class: "panel" },
+        el("h2", {}, "SSO group default assignments"),
+        el("p", { class: "muted", style: "margin:4px 0 12px" }, "When an SSO user mints a new personal token, matching Pocket ID group assignments are copied automatically."),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Group name"), gNameIn),
+          el("div", { style: "flex:0 0 130px" }, el("label", {}, "Kind"), gKind),
+          el("div", {}, el("label", {}, "Target"), gTarget),
+          el("div", { style: "flex:0 0 130px" }, el("label", {}, "Pin"), gPin),
+          el("button", { class: "btn primary", onclick: addGroupAssign }, "Assign")),
+        groupAssigns.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No group defaults configured")) :
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
+          el("thead", {}, el("tr", {}, el("th", {}, "Group"), el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Pin"), el("th", {}, ""))),
+          el("tbody", {}, ...groupAssigns.map((g) => el("tr", {},
+            el("td", { class: "name" }, g.group_name),
+            el("td", { class: "muted" }, g.kind),
+            el("td", { class: "name" }, g.target_name || "#" + g.target_id),
+            el("td", { class: "num" }, g.pin),
+            el("td", { class: "right" }, el("button", { class: "btn small danger", onclick: async () => { await api(`/api/group-assignments/${g.id}`, { method: "DELETE", body: "{}" }); toast("Removed"); render(); } }, "Remove")))))))),
+    );
+  } catch (e) { app.replaceChildren(errorPanel(e)); }
+}
+
 // ---------- audit ----------
 async function viewAudit(app) {
   app.replaceChildren(el("div", { class: "empty" }, "Reading the log…"));
@@ -1457,14 +1809,14 @@ async function viewAudit(app) {
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Audit log"), el("span", { class: "count" }, `${rows.length} entries`)),
       rows.length === 0 ? el("div", { class: "panel" }, el("div", { class: "empty" }, el("strong", {}, "The log is empty"), "Every publish, approval and assignment is recorded here.")) :
-      el("table", { class: "ledger" },
+      el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
         el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Action"), el("th", {}, "Actor"), el("th", {}, "Detail"), el("th", { class: "right" }, "When"))),
         el("tbody", {}, ...rows.map((a, i) => el("tr", {},
           el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
           el("td", { class: "mono" }, a.action),
-          el("td", { class: "muted" }, `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
+          el("td", { class: "muted" }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
           el("td", { class: "desc" }, a.detail_json),
-          el("td", { class: "num right" }, a.ts))))),
+          el("td", { class: "num right" }, a.ts)))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -1512,19 +1864,68 @@ async function viewSettings(app) {
       } catch (e) { aiResult.replaceChildren(errorPanel(e)); }
     };
 
+    // ---- SSO / OIDC (Pocket ID) panel ----
+    const o = s.oidc;
+    const oidcEnabled = el("input", { type: "checkbox", checked: o.enabled ? true : null });
+    const oidcDisplay = el("input", { type: "text", value: o.display_name, placeholder: "Pocket ID" });
+    const oidcIssuer = el("input", { type: "text", value: o.issuer, placeholder: "https://id.example.com" });
+    const oidcClientId = el("input", { type: "text", value: o.client_id, placeholder: "skills-hub" });
+    const oidcSecret = el("input", { type: "password", placeholder: o.client_secret_set ? "saved — leave blank to keep" : "optional (Public Client + PKCE)" });
+    const oidcScopes = el("input", { type: "text", value: o.scopes, placeholder: "openid profile email groups" });
+    const oidcAdminGroups = el("input", { type: "text", value: o.admin_groups, placeholder: "skills-admins, admins" });
+    const oidcEditorGroups = el("input", { type: "text", value: o.editor_groups, placeholder: "skills-editors, engineering" });
+    const oidcDefaultRole = el("select", {}, ...["viewer", "editor", "admin"].map((r) => el("option", { value: r, selected: o.default_role === r }, r)));
+    const oidcAutoProv = el("input", { type: "checkbox", checked: o.auto_provision ? true : null });
+    const oidcPublicBase = el("input", { type: "text", value: o.public_base_url, placeholder: location.origin });
+    const oidcResult = el("div");
+
+    const saveOidc = async () => {
+      try {
+        await api("/api/settings/oidc", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: oidcEnabled.checked,
+            display_name: oidcDisplay.value.trim(),
+            issuer: oidcIssuer.value.trim(),
+            client_id: oidcClientId.value.trim(),
+            ...(oidcSecret.value ? { client_secret: oidcSecret.value } : {}),
+            scopes: oidcScopes.value.trim(),
+            admin_groups: oidcAdminGroups.value.trim(),
+            editor_groups: oidcEditorGroups.value.trim(),
+            default_role: oidcDefaultRole.value,
+            auto_provision: oidcAutoProv.checked,
+            public_base_url: oidcPublicBase.value.trim(),
+          }),
+        });
+        providersCache = null;
+        toast("SSO / OIDC settings saved — live immediately");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+    const testOidc = async () => {
+      oidcResult.replaceChildren(el("span", { class: "muted" }, "Testing discovery…"));
+      try {
+        const r = await api("/api/settings/oidc/test", { method: "POST", body: JSON.stringify({ issuer: oidcIssuer.value.trim() || undefined }) });
+        if (!r.ok) {
+          oidcResult.replaceChildren(el("div", { class: "error-banner" }, `Failed${r.ms != null ? ` (${r.ms}ms)` : ""} — ${r.detail}`));
+          return;
+        }
+        oidcResult.replaceChildren(el("div", { class: "notice" },
+          `Connected in ${r.ms}ms · issuer: ${r.issuer} · ${r.jwks_keys} JWK key${r.jwks_keys === 1 ? "" : "s"} · PKCE S256: ${r.pkce_s256 === true ? "supported" : r.pkce_s256 === false ? "not advertised" : "unknown"}`));
+      } catch (e) { oidcResult.replaceChildren(errorPanel(e)); }
+    };
+
     // ---- admin token panel ----
     const rotResult = el("div");
     const rotate = async () => {
       if (!(await confirmDialog("Rotate the admin token?",
-        "A new admin token is generated. Your current token (and every session signed in with it) stops working immediately.",
+        "A new admin token is generated. Your current break-glass token stops working immediately.",
         "Rotate now"))) return;
       try {
         const r = await api("/api/settings/admin-token/rotate", { method: "POST", body: "{}" });
-        store.token = r.token; // keep this browser signed in
         rotResult.replaceChildren(el("div", { class: "notice" },
           el("strong", {}, "New admin token — copy it now, it is shown once."),
           el("pre", { class: "code", style: "margin-top:8px" }, r.token)));
-        render();
       } catch (e) {
         rotResult.replaceChildren(el("div", { class: "error-banner" }, e.message));
       }
@@ -1532,6 +1933,35 @@ async function viewSettings(app) {
 
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Settings"), el("span", { class: "count" }, "changes apply immediately — no restart")),
+      el("div", { class: "panel" },
+        el("h2", {}, "SSO / OIDC (Pocket ID)"),
+        el("p", { class: "muted", style: "margin-top:0" },
+          "Works with Pocket ID (Public Client + PKCE or confidential client) and any standard OIDC provider. Include ",
+          el("code", { class: "mono" }, "groups"), " in scopes for Pocket ID role mapping."),
+        el("div", { class: "snippet", style: "margin-bottom:16px" },
+          el("div", { class: "snippet-head" },
+            el("label", {}, "Callback / Redirect URI (add this to your Pocket ID OIDC client)"),
+            copyBtn(o.callback_url)),
+          el("pre", { class: "code" }, o.callback_url)),
+        el("div", { class: "checkline", style: "gap:16px;margin-bottom:12px" },
+          el("label", {}, oidcEnabled, "Enable SSO login"),
+          el("label", {}, oidcAutoProv, "Auto-provision new SSO users")),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Provider label ", srcTag(o.source.display_name)), oidcDisplay),
+          el("div", {}, el("label", {}, "Issuer URL ", srcTag(o.source.issuer)), oidcIssuer),
+          el("div", {}, el("label", {}, "Public Base URL ", srcTag(o.source.public_base_url)), oidcPublicBase)),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Client ID ", srcTag(o.source.client_id)), oidcClientId),
+          el("div", {}, el("label", {}, "Client secret ", srcTag(o.source.client_secret)), oidcSecret),
+          el("div", {}, el("label", {}, "Scopes ", srcTag(o.source.scopes)), oidcScopes)),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Admin groups (comma-separated) ", srcTag(o.source.admin_groups)), oidcAdminGroups),
+          el("div", {}, el("label", {}, "Editor groups (comma-separated) ", srcTag(o.source.editor_groups)), oidcEditorGroups),
+          el("div", { style: "flex:0 0 175px" }, el("label", {}, "Default role ", srcTag(o.source.default_role)), oidcDefaultRole)),
+        el("div", { class: "checkline", style: "gap:8px;margin-top:12px" },
+          el("button", { class: "btn", onclick: testOidc }, "Test discovery"),
+          el("button", { class: "btn primary", onclick: saveOidc }, "Save SSO settings")),
+        oidcResult),
       el("div", { class: "panel" },
         el("h2", {}, "AI endpoint"),
         el("p", { class: "muted", style: "margin-top:0" },
@@ -1548,12 +1978,12 @@ async function viewSettings(app) {
           el("button", { class: "btn primary", onclick: saveAi }, "Save")),
         aiResult),
       el("div", { class: "panel" },
-        el("h2", {}, "Admin token"),
+        el("h2", {}, "Break-glass admin token"),
         el("p", { class: "muted", style: "margin-top:0" },
-          "Signs into this admin UI and grants full control. Rotate it if it may have leaked. ",
+          "Emergency admin access and CI automation token. Rotate it if it may have leaked. ",
           locked(s.admin_token_source)
             ? "It comes from the ADMIN_TOKEN environment variable, so rotation is disabled here. Remove the env var and restart — the current token keeps working — then rotate from this page."
-            : "Client tokens are unaffected."),
+            : "User accounts and client tokens are unaffected."),
         el("div", { class: "checkline", style: "gap:8px" },
           el("button", { class: "btn", disabled: locked(s.admin_token_source), onclick: rotate }, "Rotate admin token")),
         rotResult),
@@ -1561,11 +1991,23 @@ async function viewSettings(app) {
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
 
-// boot
+// boot: restore cookie session via GET /api/me
 const initial = location.hash.replace("#", "");
-if (PAGES.some(([id]) => id === initial)) state.page = initial;
-render();
+if (ALL_PAGES.some(([id]) => id === initial)) state.page = initial;
 window.addEventListener("hashchange", () => {
   const p = location.hash.replace("#", "");
-  if (PAGES.some(([id]) => id === p) && p !== state.page) { state.page = p; state.skill = null; state.token = null; render(); }
+  if (ALL_PAGES.some(([id]) => id === p) && p !== state.page) { state.page = p; state.skill = null; state.token = null; render(); }
 });
+(async () => {
+  try {
+    currentUser = await api("/api/me");
+  } catch {
+    currentUser = null;
+  }
+  const nextUrl = safeNextUrl();
+  if (currentUser && nextUrl) {
+    location.href = nextUrl;
+    return;
+  }
+  render();
+})();

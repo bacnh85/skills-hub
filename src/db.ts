@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -11,6 +11,28 @@ export function sha256(s: string | Buffer): string {
 
 export function genToken(prefix: string): string {
   return `${prefix}_${randomBytes(24).toString("hex")}`;
+}
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  const key = scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString("hex");
+  return `scrypt$${salt}$${key}`;
+}
+
+export function verifyPassword(password: string, stored: string | null | undefined): boolean {
+  if (!stored) return false;
+  const parts = stored.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const [, salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    const expected = Buffer.from(keyHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 const MIGRATIONS: Record<number, string> = {
@@ -153,6 +175,54 @@ CREATE TABLE chat_messages (
 );
 CREATE INDEX idx_chat_session ON chat_messages(session_id, id);
 `,
+  5: `
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT UNIQUE NOT NULL,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('admin','editor','viewer')),
+  password_hash TEXT,
+  oidc_issuer TEXT,
+  oidc_sub TEXT,
+  groups_json TEXT NOT NULL DEFAULT '[]',
+  disabled_at TEXT,
+  last_login_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(oidc_issuer, oidc_sub)
+);
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  admin_id INTEGER REFERENCES admins(id) ON DELETE CASCADE,
+  auth_method TEXT NOT NULL DEFAULT 'local',
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  user_agent TEXT,
+  ip TEXT
+);
+CREATE INDEX idx_sessions_expires ON sessions(expires_at);
+CREATE TABLE oidc_states (
+  state TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  code_verifier TEXT NOT NULL,
+  redirect_to TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE group_assignments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('category','collection','skill')),
+  target_id INTEGER NOT NULL,
+  pin TEXT NOT NULL DEFAULT 'latest',
+  UNIQUE(group_name, kind, target_id)
+);
+ALTER TABLE tokens ADD COLUMN owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE tokens ADD COLUMN expires_at TEXT;
+ALTER TABLE skills ADD COLUMN owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE skill_versions ADD COLUMN author_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE skill_versions ADD COLUMN reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE chat_messages ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+`,
 };
 
 function loadMigrations(d: DatabaseSync) {
@@ -178,7 +248,7 @@ export function initDb(path: string) {
 }
 
 export function audit(
-  actor_kind: "admin" | "token" | "system",
+  actor_kind: "admin" | "user" | "token" | "system",
   actor_id: number | null,
   action: string,
   detail: unknown = {},

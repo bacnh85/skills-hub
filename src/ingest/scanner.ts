@@ -98,21 +98,19 @@ function collectFiles(dir: string, cur: string, out: FoundFile[], flags: Set<str
     } else if (e.isFile()) {
       const buf = readFileSync(p);
       const rel = relative(dir, p).split(sep).join("/");
-      if (rel !== "SKILL.md") {
-        if (buf.includes(0)) {
-          // fonts, images and other binaries are ordinary skill assets
-          notes.add(`binary asset kept: ${rel}`);
-          continue;
-        }
-        const text = buf.toString("utf8");
-        const hits = new Set<string>();
-        for (const pat of INJECTION_PATTERNS) {
-          if (pat.test(text)) hits.add(`prompt-injection detected in ${rel}`);
-        }
-        for (const hit of hits) flags.add(hit);
-        for (const pat of SECRET_PATTERNS) {
-          if (pat.test(text)) flags.add(`possible-secret in ${rel}`);
-        }
+      if (rel !== "SKILL.md" && buf.includes(0)) {
+        // fonts, images and other binaries are skipped (hub stores text only)
+        notes.add(`binary asset skipped: ${rel}`);
+        continue;
+      }
+      const text = buf.toString("utf8");
+      const hits = new Set<string>();
+      for (const pat of INJECTION_PATTERNS) {
+        if (pat.test(text)) hits.add(`prompt-injection detected in ${rel}`);
+      }
+      for (const hit of hits) flags.add(hit);
+      for (const pat of SECRET_PATTERNS) {
+        if (pat.test(text)) flags.add(`possible-secret in ${rel}`);
       }
       out.push({ path: rel, content: buf });
     }

@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import * as tar from "tar";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { extract } from "../zipstub.ts";
+import { config } from "../config.ts";
 
 export interface FetchedSource {
   dir: string; // temp dir containing skill folders
@@ -49,7 +50,19 @@ export async function fetchSource(parsed: ParsedSource): Promise<FetchedSource> 
       if (buf.length > 100 * 1024 * 1024) throw new Error("repo archive over 100 MiB");
       await pipeline(Readable.from(buf), tar.x({ cwd: dir }));
       // tarball extracts to <repo>-<sha>/ — flatten
-      return { dir: flatten(dir), cleanup, kind: "github" };
+      const root = flatten(dir);
+      if (parsed.subpath) {
+        const sub = resolve(root, parsed.subpath);
+        const rootPrefix = resolve(root) + sep;
+        if (sub !== resolve(root) && !sub.startsWith(rootPrefix)) {
+          throw new Error(`invalid subpath '${parsed.subpath}'`);
+        }
+        if (!statSync(sub, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new Error(`subpath '${parsed.subpath}' not found in repository`);
+        }
+        return { dir: sub, cleanup, kind: "github" };
+      }
+      return { dir: root, cleanup, kind: "github" };
     }
     if (parsed.kind === "git") {
       const { simpleGit } = await import("simple-git");
@@ -57,6 +70,7 @@ export async function fetchSource(parsed: ParsedSource): Promise<FetchedSource> 
       return { dir, cleanup, kind: "git" };
     }
     if (parsed.kind === "direct") {
+      assertSafeRemoteUrl(parsed.url);
       const res = await fetch(parsed.url);
       if (!res.ok) throw new Error(`direct fetch failed: ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
@@ -76,13 +90,38 @@ export async function fetchSource(parsed: ParsedSource): Promise<FetchedSource> 
       return { dir, cleanup, kind: "direct" };
     }
     // local
-    const { statSync, cpSync } = await import("node:fs");
-    if (!statSync(parsed.url).isDirectory()) throw new Error(`local path '${parsed.url}' is not a directory`);
+    if (!config.ALLOW_LOCAL_INGEST) {
+      throw new Error("local path import is disabled (set ALLOW_LOCAL_INGEST=true to enable)");
+    }
+    const { statSync: stat2, cpSync } = await import("node:fs");
+    if (!stat2(parsed.url).isDirectory()) throw new Error(`local path '${parsed.url}' is not a directory`);
     cpSync(parsed.url, dir, { recursive: true });
     return { dir, cleanup, kind: "local" };
   } catch (e) {
     cleanup();
     throw e;
+  }
+}
+
+// Block cloud metadata endpoints to prevent SSRF during direct URL import.
+function assertSafeRemoteUrl(raw: string) {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`invalid URL '${raw}'`);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`unsupported URL scheme '${u.protocol}'`);
+  }
+  const host = u.hostname.toLowerCase();
+  if (
+    host === "169.254.169.254" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host.startsWith("169.254.")
+  ) {
+    throw new Error(`blocked metadata URL host '${host}'`);
   }
 }
 

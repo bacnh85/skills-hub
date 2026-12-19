@@ -19,6 +19,7 @@ export interface PublishInput {
   sourceUrl?: string;
   authorKind: "admin" | "token";
   authorTokenId?: number;
+  authorUserId?: number;
   createIfMissing?: boolean;
   source?: "manual" | "ingest" | "client";
   description?: string; // for createIfMissing
@@ -55,9 +56,10 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
 
   if (!skill) {
     if (!input.createIfMissing) return { ok: false, error: `skill '${input.skillName}' not found` };
-    db.prepare("INSERT INTO skills (name, source) VALUES (?, ?)").run(
+    db.prepare("INSERT INTO skills (name, source, owner_user_id) VALUES (?, ?, ?)").run(
       input.skillName,
       input.source ?? (input.authorKind === "token" ? "client" : "manual"),
+      input.authorUserId ?? null,
     );
     skill = db.prepare("SELECT * FROM skills WHERE name = ?").get(input.skillName) as {
       id: number;
@@ -105,7 +107,7 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
   try {
     const r = db
       .prepare(
-        "INSERT INTO skill_versions (skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, source_url) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO skill_versions (skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, source_url) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         skill.id,
@@ -117,6 +119,7 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
         status,
         input.authorKind,
         input.authorTokenId ?? null,
+        input.authorUserId ?? null,
         input.sourceUrl ?? null,
       );
     const versionId = Number(r.lastInsertRowid);
@@ -147,7 +150,9 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
         "UPDATE skills SET current_version_id = ?, status = ?, updated_at = datetime('now') WHERE id = ?",
       ).run(versionId, nextStatus, skill.id);
     }
-    audit(input.authorKind, input.authorTokenId ?? null, "skill.publish", {
+    const auditKind = input.authorUserId != null ? "user" : input.authorKind;
+    const auditId = input.authorUserId != null ? input.authorUserId : (input.authorTokenId ?? null);
+    audit(auditKind, auditId, "skill.publish", {
       skill: input.skillName,
       semver: input.semver,
       status,
@@ -162,10 +167,16 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
   }
 }
 
-export function approveVersion(versionId: number, makeCurrent: boolean): boolean {
+export interface ReviewerInfo {
+  kind: "admin" | "user";
+  id: number | null;
+}
+
+export function approveVersion(versionId: number, makeCurrent: boolean, reviewer?: ReviewerInfo): boolean {
   const v = db.prepare("SELECT * FROM skill_versions WHERE id = ?").get(versionId) as any;
   if (!v) return false;
-  db.prepare("UPDATE skill_versions SET status = 'approved' WHERE id = ?").run(versionId);
+  const reviewerUserId = reviewer?.kind === "user" ? reviewer.id : null;
+  db.prepare("UPDATE skill_versions SET status = 'approved', reviewed_by_user_id = ? WHERE id = ?").run(reviewerUserId, versionId);
   if (makeCurrent || !v.skill_id) {
     db.prepare("UPDATE skills SET current_version_id = ?, status = 'published', updated_at = datetime('now') WHERE id = ?").run(
       versionId,
@@ -177,15 +188,27 @@ export function approveVersion(versionId: number, makeCurrent: boolean): boolean
       db.prepare("UPDATE skills SET status = 'published' WHERE id = ?").run(v.skill_id);
     }
   }
-  audit("admin", null, "skill.version.approve", { version_id: versionId, make_current: makeCurrent });
+  audit(reviewer?.kind ?? "admin", reviewer?.id ?? null, "skill.version.approve", { version_id: versionId, make_current: makeCurrent });
   return true;
 }
 
-export function rejectVersion(versionId: number): boolean {
-  const r = db.prepare("UPDATE skill_versions SET status = 'rejected' WHERE id = ?").run(versionId);
+export function rejectVersion(versionId: number, reviewer?: ReviewerInfo): boolean {
+  const reviewerUserId = reviewer?.kind === "user" ? reviewer.id : null;
+  const r = db.prepare("UPDATE skill_versions SET status = 'rejected', reviewed_by_user_id = ? WHERE id = ?").run(reviewerUserId, versionId);
   if (Number(r.changes) === 0) return false;
-  audit("admin", null, "skill.version.reject", { version_id: versionId });
+  audit(reviewer?.kind ?? "admin", reviewer?.id ?? null, "skill.version.reject", { version_id: versionId });
   return true;
+}
+
+export function isVersionAllowedByPin(pin: string, requestedSemver: string): boolean {
+  if (!pin || pin === "latest") return true;
+  if (pin.startsWith("major:")) {
+    const major = Number(pin.slice(6));
+    const parsed = semver.parse(requestedSemver);
+    return Boolean(parsed && parsed.major === major);
+  }
+  const want = pin.replace(/^exact:/, "");
+  return requestedSemver === want;
 }
 
 // resolve the concrete version for a skill given a pin policy
@@ -294,16 +317,31 @@ export function restoreSkill(snap: SkillSnapshot): boolean {
   const categoryId = s.category_id && db.prepare("SELECT id FROM categories WHERE id = ?").get(s.category_id) ? s.category_id : null;
   const r = db
     .prepare(
-      "INSERT INTO skills (id, name, category_id, status, source, security_flags_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+      "INSERT INTO skills (id, name, category_id, owner_user_id, status, source, security_flags_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
     )
-    .run(s.id, s.name, categoryId, s.status, s.source, s.security_flags_json, s.created_at, s.updated_at);
+    .run(s.id, s.name, categoryId, s.owner_user_id ?? null, s.status, s.source, s.security_flags_json, s.created_at, s.updated_at);
   const skillId = Number(r.lastInsertRowid);
   for (const v of snap.versions as any[]) {
     const vr = db
       .prepare(
-        "INSERT INTO skill_versions (id, skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, source_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO skill_versions (id, skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, reviewed_by_user_id, source_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
-      .run(v.id, skillId, v.semver, v.body, v.frontmatter_json, v.lint_score, v.lint_report_json, v.status, v.author_kind, v.author_token_id, v.source_url, v.created_at);
+      .run(
+        v.id,
+        skillId,
+        v.semver,
+        v.body,
+        v.frontmatter_json,
+        v.lint_score,
+        v.lint_report_json,
+        v.status,
+        v.author_kind,
+        v.author_token_id,
+        v.author_user_id ?? null,
+        v.reviewed_by_user_id ?? null,
+        v.source_url,
+        v.created_at,
+      );
     const versionId = Number(vr.lastInsertRowid);
     for (const f of v.files as any[])
       db.prepare("INSERT INTO skill_files (skill_version_id, path, content, sha256, size) VALUES (?,?,?,?,?)").run(versionId, f.path, f.content, f.sha256, f.size);
