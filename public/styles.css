@@ -209,6 +209,16 @@ h3 {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-md);
+  box-shadow: var(--el-sm);
+}
+.table-wrap > .ledger {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
 }
 .row-actions {
   display: inline-flex;
@@ -398,17 +408,56 @@ label {
   font-size: var(--fs-xs);
   font-weight: 500;
   color: var(--ink);
-  padding: var(--sp-1) var(--sp-2);
+  padding: 10px var(--sp-2);
   border-bottom: 1px solid var(--rule);
   background: var(--paper-deep);
   white-space: nowrap;
+  vertical-align: middle;
 }
 .ledger tbody td {
-  padding: var(--sp-2);
+  padding: 12px var(--sp-2);
   border-bottom: 1px solid var(--rule);
   font-size: var(--fs-sm);
-  vertical-align: top;
+  vertical-align: middle;
   white-space: nowrap;
+}
+.ledger select {
+  padding: 4px 8px;
+  font-size: var(--fs-xs);
+}
+.ledger .col-fit {
+  width: 1%;
+  white-space: nowrap;
+}
+.ledger .col-act {
+  width: 40px;
+  padding-left: 4px;
+  padding-right: 10px;
+  text-align: right;
+}
+.ledger .wrap-cell {
+  white-space: normal;
+  word-break: break-word;
+}
+.ledger.compact thead th {
+  padding: 8px 10px;
+}
+.ledger.compact tbody td {
+  padding: 9px 10px;
+}
+.ledger.compact .idx {
+  padding-left: 12px;
+  padding-right: 6px;
+}
+.ledger.compact .trunc {
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ledger.compact .trunc-sm {
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ledger tbody tr:last-child td {
   border-bottom: none;
@@ -424,6 +473,8 @@ label {
   color: var(--index-numeral);
   font-variant-numeric: tabular-nums;
   width: 1%;
+  padding-left: 14px;
+  padding-right: 8px;
   user-select: none;
 }
 .ledger .name {
@@ -577,6 +628,7 @@ tr.row:focus-within .row-del {
   color: var(--forest);
   text-decoration: underline;
   text-underline-offset: 3px;
+  padding: 0;
 }
 .count-link:hover {
   color: var(--forest-deep);
@@ -588,13 +640,16 @@ tr.row:focus-within .row-del {
 }
 .ledger.fixed th:nth-child(1),
 .ledger.fixed td:first-child {
-  width: 44px;
+  width: 50px;
 }
 .ledger.fixed th:nth-child(2) {
-  width: 30%;
+  width: 26%;
+}
+.split .ledger.fixed th:nth-child(2) {
+  width: 34%;
 }
 .ledger.fixed th:last-child {
-  width: 96px;
+  width: 108px;
 }
 .ledger.fixed td.name {
   overflow: hidden;
@@ -668,11 +723,15 @@ tr.row:focus-within .row-del {
   color: var(--forest);
 }
 .cell-check {
-  width: 32px;
+  width: 36px;
+  padding-left: 12px;
+  padding-right: 4px;
   text-align: center;
 }
 .cell-check input[type="checkbox"] {
   accent-color: var(--forest);
+  vertical-align: middle;
+  margin: 0;
 }
 .row-open {
   width: 24px;
@@ -696,13 +755,20 @@ tr.row:focus-within .row-del {
 .split-menu > div {
   min-width: 0;
 }
-.split-menu .ledger td:nth-child(2),
-.split-menu .ledger th:nth-child(2) {
-  max-width: 220px;
+.skills-table thead th,
+.skills-table tbody td {
+  padding-left: 12px;
+  padding-right: 12px;
 }
-.split-menu .ledger td:nth-child(2) {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.skills-table .name-cell {
+  min-width: 200px;
+  max-width: 340px;
+}
+.skills-table .row-desc {
+  max-width: 100%;
+}
+.skills-table .tags-cell {
+  max-width: 180px;
 }
 .split-menu .ledger td:last-child {
   white-space: nowrap;
@@ -723,7 +789,10 @@ tr.row:focus-within .row-del {
   display: flex;
   gap: var(--sp-1);
   align-items: center;
+}
+.tagline input {
   flex: 1;
+  min-width: 0;
 }
 
 /* ---------- cards / panels ---------- */
@@ -750,7 +819,7 @@ tr.row:focus-within .row-del {
 
 .grid-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
 }
@@ -783,6 +852,9 @@ tr.row:focus-within .row-del {
 }
 .form-row > div {
   flex: 1 1 180px;
+}
+.form-row > .checkline {
+  padding-bottom: 8px;
 }
 .form-row input,
 .form-row select {
@@ -1287,15 +1359,6 @@ pre.code.diff {
   }
 }
 
-/* tablet band: wide ledgers scroll on their own axis instead of the page */
-@media (max-width: 1080px) {
-  .ledger {
-    display: block;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-}
-
 /* the one page-load reveal */
 @media (prefers-reduced-motion: no-preference) {
   main {
@@ -1383,24 +1446,12 @@ pre.code.diff {
   /* fixed-layout tables must shrink with the viewport, not force scroll */
   .ledger.fixed {
     table-layout: auto;
-    display: block;
-    overflow-x: auto;
-  }
-  .ledger.fixed thead {
-    display: table-header-group;
   }
   .ledger.fixed th:nth-child(2) {
     width: auto;
   }
-  .ledger .col-desc,
-  .ledger .desc {
+  .ledger .col-desc {
     display: none;
-  }
-  /* records stay scannable: the table scrolls on its own axis, the page never does */
-  .ledger {
-    display: block;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
   }
   .page-head h1 {
     font-size: var(--fs-xl);

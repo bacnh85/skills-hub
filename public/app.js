@@ -17,6 +17,7 @@ const el = (tag, attrs = {}, ...kids) => {
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const mcpJson = (tok) => JSON.stringify({ mcpServers: { "skills-hub": { url: `${location.origin}/mcp`, headers: { Authorization: `Bearer ${tok}` } } } }, null, 2);
 const copyBtn = (text) => el("button", { class: "btn small", onclick: () => { navigator.clipboard.writeText(text); toast("Copied"); } }, "Copy");
+const tableWrap = (tbl) => el("div", { class: "table-wrap" }, tbl);
 
 // Session-based auth (HttpOnly cookie); no bearer token stored in localStorage.
 let currentUser = null; // { kind, id, email, display_name, role, groups, has_password }
@@ -628,20 +629,26 @@ async function viewDashboard(app) {
       el("div", { class: isAdmin() ? "split" : "" },
         ...(isAdmin() ? [el("div", { class: "panel" }, el("h2", {}, "Recent activity"),
           audit.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "Nothing recorded yet"), "Actions appear here as you publish, assign and approve.") :
-          el("div", { class: "table-wrap" }, el("table", { class: "ledger" }, el("tbody", {}, ...audit.map((a, i) => el("tr", { class: "row" },
-            el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-            el("td", { class: "mono" }, a.action),
-            el("td", { class: "muted" }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
-            el("td", { class: "num right" }, a.ts),
-          ))))))] : []),
+          tableWrap(el("table", { class: "ledger compact" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", {}, "Actor"), el("th", { class: "right col-fit" }, "When"))),
+            el("tbody", {}, ...audit.map((a, i) => {
+              const actor = a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`;
+              return el("tr", { class: "row" },
+                el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
+                el("td", { class: "mono trunc", title: a.action }, a.action),
+                el("td", { class: "muted trunc-sm", title: actor }, actor),
+                el("td", { class: "num right col-fit", title: a.ts }, (a.ts || "").slice(5, 16)));
+            })))))] : []),
         el("div", { class: "panel" }, el("h2", {}, "Most loaded skills"),
           usage.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No agent reads yet"), "Connect a client token over MCP and the skills it loads show up here.") :
-          el("div", { class: "table-wrap" }, el("table", { class: "ledger" }, el("tbody", {}, ...usage.map((u, i) => el("tr", { class: "row" },
-            el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-            el("td", { class: "name" }, u.skill_name),
-            el("td", { class: "num" }, u.skill_version || "—"),
-            el("td", { class: "num right" }, u.n === 1 ? "1 load" : `${u.n} loads`),
-          )))))),
+          tableWrap(el("table", { class: "ledger compact" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", { class: "col-fit" }, "Version"), el("th", { class: "right col-fit" }, "Loads"))),
+            el("tbody", {}, ...usage.map((u, i) => el("tr", { class: "row" },
+              el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
+              el("td", { class: "name trunc", title: u.skill_name }, u.skill_name),
+              el("td", { class: "num col-fit" }, u.skill_version || "—"),
+              el("td", { class: "num right col-fit" }, u.n === 1 ? "1 load" : `${u.n} loads`),
+            )))))),
       ),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -725,6 +732,8 @@ async function viewSkills(app) {
       } catch (e) { toast(e.message, true); }
     }
 
+    const canEdit = isEditorOrAdmin();
+    const colCount = canEdit ? 7 : 5;
     const draw = () => {
       const rows = skills.filter((s) =>
         matchesBase(s) &&
@@ -732,7 +741,7 @@ async function viewSkills(app) {
         (activeTags.size === 0 || [...activeTags].every((t) => (s.tags || []).includes(t))));
       if (rows.length === 0) {
         tableBody.replaceChildren(
-          el("tr", {}, el("td", { colspan: 7 },
+          el("tr", {}, el("td", { colspan: colCount },
             el("div", { class: "empty" }, el("strong", {}, "No skills match"), "Adjust the filters, or create a skill or import a repo."))),
         );
         return;
@@ -747,7 +756,7 @@ async function viewSkills(app) {
       const ordered = [...byCat.entries()].sort((a, b) => (a[0] === "Uncategorized") - (b[0] === "Uncategorized") || a[0].localeCompare(b[0]));
       const out = [];
       for (const [cat, items] of ordered) {
-        out.push(el("tr", { class: "group-row" }, el("td", { colspan: 7 },
+        out.push(el("tr", { class: "group-row" }, el("td", { colspan: colCount },
           el("span", { class: "group-label" }, cat),
           el("span", { class: "muted" }, ` ${items.length} skill${items.length === 1 ? "" : "s"}`))));
         for (const [i, s] of items.entries()) {
@@ -772,14 +781,14 @@ async function viewSkills(app) {
             } catch (e2) { toast(e2.message, true); }
           } }, "✕");
           out.push(el("tr", { class: "row", tabindex: "0", onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
-            el("td", { class: "cell-check" }, box),
+            canEdit ? el("td", { class: "cell-check" }, box) : null,
             el("td", { class: "name-cell" }, el("span", { class: "name" }, s.name),
               s.description ? el("span", { class: "row-desc" }, s.description) : null),
-            el("td", { class: "col-desc" }, tagChips(s.tags || [])),
-            el("td", { class: "num" }, s.current_semver || "—"),
-            el("td", {}, pill(s.status)),
-            el("td", { class: "num right" }, s.updated_at?.slice(0, 10) || ""),
-            el("td", { class: "right" }, del)));
+            el("td", { class: "tags-cell" }, tagChips(s.tags || [])),
+            el("td", { class: "num col-fit" }, s.current_semver || "—"),
+            el("td", { class: "col-fit" }, pill(s.status)),
+            el("td", { class: "num col-fit right" }, s.updated_at?.slice(0, 10) || ""),
+            canEdit ? el("td", { class: "col-act" }, del) : null));
         }
       }
       tableBody.replaceChildren(...out);
@@ -792,13 +801,20 @@ async function viewSkills(app) {
 
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Skills"), el("span", { class: "count" }, `${skills.length} records`),
-        el("div", { class: "actions" }, ...(isEditorOrAdmin() ? [deleteBtn, selCount, el("button", { class: "btn primary", onclick: () => newSkillDialog(cats) }, "New skill")] : []))),
+        el("div", { class: "actions" }, ...(canEdit ? [deleteBtn, selCount, el("button", { class: "btn primary", onclick: () => newSkillDialog(cats) }, "New skill")] : []))),
       el("div", { class: "split-menu" },
         menu,
         el("div", {},
           el("div", { class: "toolbar" }, search, statusFilter),
-          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", { class: "cell-check" }), el("th", {}, "Skill"), el("th", { class: "col-desc" }, "Tags"), el("th", {}, "Version"), el("th", {}, "Status"), el("th", { class: "right" }, "Updated"), el("th", {}, ""))),
+          tableWrap(el("table", { class: "ledger skills-table" },
+            el("thead", {}, el("tr", {},
+              canEdit ? el("th", { class: "cell-check" }) : null,
+              el("th", {}, "Skill"),
+              el("th", { class: "tags-cell" }, "Tags"),
+              el("th", { class: "col-fit" }, "Version"),
+              el("th", { class: "col-fit" }, "Status"),
+              el("th", { class: "col-fit right" }, "Updated"),
+              canEdit ? el("th", { class: "col-act" }, "") : null)),
             tableBody)))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -907,13 +923,13 @@ async function viewSkillDetail(app, name) {
             el("dt", {}, "Created"), el("dd", {}, s.created_at),
             el("dt", {}, "Updated"), el("dd", {}, s.updated_at)),
           el("div", { class: "form-row", style: "margin-top:24px" }, el("div", {}, el("label", {}, "Category"), catSel)),
-          el("div", { class: "form-row" }, el("div", { class: "tagline" }, el("label", {}, "Tags"), tagsIn, isEditorOrAdmin() ? el("button", { class: "btn small", onclick: saveTags }, "Save") : null)),
+          el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Tags"), el("div", { class: "tagline" }, tagsIn, isEditorOrAdmin() ? el("button", { class: "btn small", onclick: saveTags }, "Save") : null))),
           el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Status"), statusSel)),
         ),
         el("div", { class: "panel" },
           el("h2", {}, "Versions"),
-          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Version"), el("th", {}, "State"), el("th", {}, "Lint"), el("th", {}, "Author"), el("th", {}))),
+          tableWrap(el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Version"), el("th", {}, "State"), el("th", {}, "Lint"), el("th", {}, "Author"), el("th", { class: "right" }))),
             el("tbody", {}, ...versionRows)))),
       ),
     );
@@ -921,19 +937,23 @@ async function viewSkillDetail(app, name) {
       const parts = [el("h2", {}, "Instructions"), el("pre", { class: "code" }, s.current.body)];
       if (s.current.files?.length) {
         parts.push(el("h3", {}, "Bundled files"));
-        parts.push(el("table", { class: "ledger" }, el("tbody", {}, ...s.current.files.map((f) =>
-          el("tr", { class: "row", tabindex: "0", onclick: () => openFileViewer(name, s.current_version_id, f), onkeydown: (e) => { if (e.key === "Enter") openFileViewer(name, s.current_version_id, f); } },
-            el("td", { class: "name" }, f.path),
-            el("td", { class: "num" }, f.size + " B"),
-            el("td", { class: "num right", title: f.sha256 }, f.sha256.slice(0, 12) + "…"))))));
+        parts.push(tableWrap(el("table", { class: "ledger" },
+          el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", { class: "col-fit" }, "Size"), el("th", { class: "right col-fit" }, "SHA-256"))),
+          el("tbody", {}, ...s.current.files.map((f) =>
+            el("tr", { class: "row", tabindex: "0", onclick: () => openFileViewer(name, s.current_version_id, f), onkeydown: (e) => { if (e.key === "Enter") openFileViewer(name, s.current_version_id, f); } },
+              el("td", { class: "name" }, f.path),
+              el("td", { class: "num col-fit" }, f.size + " B"),
+              el("td", { class: "num right col-fit", title: f.sha256 }, f.sha256.slice(0, 12) + "…")))))));
       }
       if (s.current.lint_report?.length) {
         parts.push(el("h3", {}, "Lint report"));
-        parts.push(el("table", { class: "ledger" }, el("tbody", {}, ...s.current.lint_report.map((d) =>
-          el("tr", {},
-            el("td", {}, pill(d.level === "error" ? "flag" : "pending")),
-            el("td", { class: "name" }, d.field || "—"),
-            el("td", { class: "desc", style: "max-width:none;white-space:normal" }, d.message))))));
+        parts.push(tableWrap(el("table", { class: "ledger" },
+          el("thead", {}, el("tr", {}, el("th", { class: "col-fit" }, "Level"), el("th", { class: "col-fit" }, "Field"), el("th", {}, "Message"))),
+          el("tbody", {}, ...s.current.lint_report.map((d) =>
+            el("tr", {},
+              el("td", { class: "col-fit" }, pill(d.level === "error" ? "flag" : "pending")),
+              el("td", { class: "name col-fit" }, d.field || "—"),
+              el("td", { class: "wrap-cell" }, d.message)))))));
       }
       app.append(el("div", { class: "panel" }, ...parts));
     }
@@ -1056,24 +1076,24 @@ async function viewTaxonomy(app) {
         el("p", { class: "muted", style: "margin:4px 0 16px" }, "The filing system — every skill sits in exactly one category. Assigning a category to a token grants all of its skills."),
         isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New category"), catName), el("button", { class: "btn primary", onclick: addCat }, "Add")) : null,
         cats.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No categories yet"), "Add one above, or let the AI desk sort skills for you.") :
-        el("table", { class: "ledger fixed" },
+        tableWrap(el("table", { class: "ledger fixed" },
           el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Category"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
-          el("tbody", {}, ...cats.map(catRow)))),
+          el("tbody", {}, ...cats.map(catRow))))),
       el("div", { class: "split" },
         el("div", { class: "panel" }, el("h2", {}, "Collections"),
           el("p", { class: "muted", style: "margin:4px 0 16px" }, "Named bundles across categories — assign a whole pack to a token as one unit, or serve it as a single .tgz archive."),
           isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New collection"), colName), el("button", { class: "btn primary", onclick: addCol }, "Add")) : null,
           cols.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No collections yet"), "A collection is a named bundle of skills you assign as one unit.") :
-          el("table", { class: "ledger fixed" },
+          tableWrap(el("table", { class: "ledger fixed" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Collection"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
-            el("tbody", {}, ...cols.map(colRow)))),
+            el("tbody", {}, ...cols.map(colRow))))),
         el("div", { class: "panel" }, el("h2", {}, "Tags"),
           el("p", { class: "muted", style: "margin:4px 0 16px" }, "Cross-cutting labels — a skill can carry many, and agents can search by them over MCP."),
           isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New tag"), tagName), el("button", { class: "btn primary", onclick: addTag }, "Add")) : null,
           tags.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tags yet"), "Tags like pdf or onboarding cut across categories.") :
-          el("table", { class: "ledger fixed" },
+          tableWrap(el("table", { class: "ledger fixed" },
             el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Tag"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
-            el("tbody", {}, ...tags.map(tagRow))))),
+            el("tbody", {}, ...tags.map(tagRow)))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -1199,9 +1219,9 @@ async function viewTokenDetail(app, tokenId) {
         el("button", { class: "btn primary", onclick: assign }, "Assign")),
       assigns.length === 0
         ? el("div", { class: "empty" }, el("strong", {}, "Nothing assigned"), "This token currently sees no skills.")
-        : el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Version policy"), el("th", {}, ""))),
-            el("tbody", {}, ...assignRows)));
+        : tableWrap(el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {}, el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Version policy"), el("th", { class: "right" }))),
+            el("tbody", {}, ...assignRows))));
 
     const previewRows = preview.map((p, i) =>
       el("tr", {},
@@ -1214,7 +1234,9 @@ async function viewTokenDetail(app, tokenId) {
       el("h2", {}, "What this token sees"),
       preview.length === 0
         ? el("div", { class: "empty" }, el("strong", {}, "Nothing yet"), "Assign a category, collection or individual skill above.")
-        : el("table", { class: "ledger" }, el("tbody", {}, ...previewRows)));
+        : tableWrap(el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", { class: "right" }, "Policy"))),
+            el("tbody", {}, ...previewRows))));
 
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", { class: "mono" }, tok.name), tok.revoked_at ? el("span", { class: "pill deprecated" }, "revoked") : el("span", { class: "pill published" }, "active"),
@@ -1269,7 +1291,7 @@ async function viewSources(app) {
         });
         report.replaceChildren(
           el("h3", {}, `Preview — ${rows.length} skills found, nothing stored`),
-          el("table", { class: "ledger" },
+          tableWrap(el("table", { class: "ledger" },
             el("thead", {}, el("tr", {}, el("th", { class: "cell-check" }, selAll), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", {}, "Files"), el("th", { class: "right" }, "Security"))),
             el("tbody", {}, ...rows.map((r) => {
               const box = el("input", { type: "checkbox", "aria-label": `Select ${r.name}`, checked: true });
@@ -1281,7 +1303,7 @@ async function viewSources(app) {
               el("td", { class: "num" }, `${r.files.length} files`),
               el("td", { class: "right" }, r.security_flags.length ? el("span", { class: "pill flag", title: r.security_flags.join("\n") }, `${r.security_flags.length} flags`) : el("span", { class: "pill published" }, "clean")));
             })),
-          ),
+          )),
           importBtn);
         importBtn.addEventListener("click", () => run([...sel]));
         syncBtn();
@@ -1603,13 +1625,13 @@ async function viewAiJobs(app, aiReady) {
           el("button", { class: "btn", disabled: !aiReady, title: aiReady ? null : "No AI endpoint configured — see Settings", onclick: () => run("improve_descriptions") }, "Improve descriptions"))),
       el("div", { class: "panel" }, el("h2", {}, "Jobs"),
         jobs.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No jobs yet"), "Run one above; results appear here with an Apply action.") :
-        el("table", { class: "ledger" },
+        tableWrap(el("table", { class: "ledger" },
           el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Job"), el("th", {}, "State"), el("th", { class: "right" }, "When"))),
           el("tbody", {}, ...jobs.map((j, i) => el("tr", { class: "row", tabindex: "0", onclick: () => openJob(j.id), onkeydown: (e) => { if (e.key === "Enter") openJob(j.id); } },
             el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
             el("td", { class: "mono" }, j.kind.replace(/_/g, " ")),
             el("td", {}, pill(j.status === "done" ? "published" : j.status === "error" ? "flag" : "pending")),
-            el("td", { class: "num right" }, j.created_at)))))),
+            el("td", { class: "num right" }, j.created_at))))))),
       detail,
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -1644,15 +1666,15 @@ function renderJobResult(job) {
     const rows = r.suggestions.map((s) =>
       el("tr", {},
         el("td", { class: "name" }, s.skill),
-        el("td", { style: "white-space:normal" }, s.description || s.category || s.error || "—"),
+        el("td", { class: "wrap-cell" }, s.description || s.category || s.error || "—"),
         el("td", { class: "right" }, applyButton(s))));
-    panel.append(el("table", { class: "ledger" },
+    panel.append(tableWrap(el("table", { class: "ledger" },
       el("thead", {}, el("tr", {}, el("th", {}, "Skill"), el("th", {}, "Suggestion"), el("th", { class: "right" }, ""))),
-      el("tbody", {}, ...rows)));
+      el("tbody", {}, ...rows))));
   } else if (r.duplicates?.length) {
-    panel.append(el("table", { class: "ledger" },
+    panel.append(tableWrap(el("table", { class: "ledger" },
       el("thead", {}, el("tr", {}, el("th", {}, "Skill A"), el("th", {}, "Skill B"), el("th", {}, "Why"))),
-      el("tbody", {}, ...r.duplicates.map((d) => el("tr", {}, el("td", { class: "name" }, d.skill_a), el("td", { class: "name" }, d.skill_b), el("td", { style: "white-space:normal" }, d.reason))))));
+      el("tbody", {}, ...r.duplicates.map((d) => el("tr", {}, el("td", { class: "name" }, d.skill_a), el("td", { class: "name" }, d.skill_b), el("td", { class: "wrap-cell" }, d.reason)))))));
   } else {
     panel.append(el("div", { class: "empty" }, el("strong", {}, "Nothing to change"), `Compared ${r.compared ?? 0} pairs; no suggestions came back.`));
   }
@@ -1731,7 +1753,7 @@ async function viewUsers(app) {
         el("td", { class: "name-cell" }, el("span", { class: "name" }, u.display_name), el("span", { class: "row-desc" }, u.email)),
         el("td", {}, roleSel),
         el("td", {}, authBadges),
-        el("td", { class: "col-desc" }, u.groups?.length ? tagChips(u.groups) : el("span", { class: "muted" }, "—")),
+        el("td", {}, u.groups?.length ? tagChips(u.groups) : el("span", { class: "muted" }, "—")),
         el("td", {}, u.disabled_at ? el("span", { class: "pill deprecated" }, "disabled") : el("span", { class: "pill published" }, "active")),
         el("td", { class: "num" }, u.last_login_at ? u.last_login_at.slice(0, 16) : "never"),
         el("td", { class: "right" }, el("div", { class: "row-actions" },
@@ -1790,7 +1812,7 @@ async function viewUsers(app) {
           el("button", { class: "btn primary", onclick: addGroupAssign }, "Assign")),
         groupAssigns.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No group defaults configured")) :
         el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, "Group"), el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Pin"), el("th", {}, ""))),
+          el("thead", {}, el("tr", {}, el("th", {}, "Group"), el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Pin"), el("th", { class: "right" }, ""))),
           el("tbody", {}, ...groupAssigns.map((g) => el("tr", {},
             el("td", { class: "name" }, g.group_name),
             el("td", { class: "muted" }, g.kind),
@@ -1815,7 +1837,7 @@ async function viewAudit(app) {
           el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
           el("td", { class: "mono" }, a.action),
           el("td", { class: "muted" }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
-          el("td", { class: "desc" }, a.detail_json),
+          el("td", { class: "desc", title: a.detail_json }, a.detail_json),
           el("td", { class: "num right" }, a.ts)))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -1972,7 +1994,7 @@ async function viewSettings(app) {
           el("div", {}, el("label", {}, "Base URL ", srcTag(s.ai.source.base_url)), aiBaseUrl),
           el("div", {}, el("label", {}, "API key ", srcTag(s.ai.source.api_key)), aiApiKey),
           el("div", {}, el("label", {}, "Model ", srcTag(s.ai.source.model)), aiModel),
-          el("div", { style: "flex:0 0 140px" }, el("label", {}, "Thinking level ", srcTag(s.ai.source.thinking_level)), aiThinking)),
+          el("div", { style: "flex:0 0 190px" }, el("label", {}, "Thinking level ", srcTag(s.ai.source.thinking_level)), aiThinking)),
         el("div", { class: "checkline", style: "gap:8px;margin-top:12px" },
           el("button", { class: "btn", onclick: testAi }, "Test connection"),
           el("button", { class: "btn primary", onclick: saveAi }, "Save")),
