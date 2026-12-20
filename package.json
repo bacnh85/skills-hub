@@ -1,6 +1,6 @@
 {
   "name": "skills-portal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted central skill registry: MCP server + admin portal with per-token skill assignment",
   "type": "module",
   "engines": {

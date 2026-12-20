@@ -17,7 +17,7 @@ import { hasScope, isAdmin, isEditorOrAdmin, resolveActor, type Actor } from "..
 import { db, usageRow } from "../db.ts";
 import * as semver from "semver";
 
-const PKG_VERSION = "0.1.0";
+const PKG_VERSION = "0.2.0";
 
 function buildMcpServer(actor: Actor): McpServer {
   const server = new McpServer(
