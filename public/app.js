@@ -258,6 +258,8 @@ function render() {
     for (const [id, label] of pages) {
       nav.append(el("button", { "aria-current": state.page === id ? "page" : null, onclick: () => go(id) }, label));
     }
+    const activeNav = nav.querySelector('[aria-current="page"]');
+    if (activeNav) activeNav.scrollIntoView({ block: "nearest", inline: "nearest" });
     if (badge) {
       badge.append(
         el("button", { class: "user-chip", type: "button", title: "Account settings", onclick: openAccountModal },
@@ -630,25 +632,25 @@ async function viewDashboard(app) {
       el("div", { class: isAdmin() ? "split" : "" },
         ...(isAdmin() ? [el("div", { class: "panel" }, el("h2", {}, "Recent activity"),
           audit.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "Nothing recorded yet"), "Actions appear here as you publish, assign and approve.") :
-          tableWrap(el("table", { class: "ledger compact" },
-            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", {}, "Actor"), el("th", { class: "right col-fit" }, "When"))),
+          tableWrap(el("table", { class: "ledger compact tbl-activity" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", { class: "hide-sm" }, "Actor"), el("th", { class: "right" }, "When"))),
             el("tbody", {}, ...audit.map((a, i) => {
               const actor = a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`;
               return el("tr", { class: "row" },
                 el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-                el("td", { class: "mono trunc", title: a.action }, a.action),
-                el("td", { class: "muted trunc-sm", title: actor }, actor),
-                el("td", { class: "num right col-fit", title: a.ts }, (a.ts || "").slice(5, 16)));
+                el("td", { class: "mono cell-trunc", title: a.action }, a.action),
+                el("td", { class: "muted hide-sm cell-trunc", title: actor }, actor),
+                el("td", { class: "num right cell-trunc", title: a.ts }, (a.ts || "").slice(5, 16)));
             })))))] : []),
         el("div", { class: "panel" }, el("h2", {}, "Most loaded skills"),
           usage.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No agent reads yet"), "Connect a client token over MCP and the skills it loads show up here.") :
-          tableWrap(el("table", { class: "ledger compact" },
-            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", { class: "col-fit" }, "Version"), el("th", { class: "right col-fit" }, "Loads"))),
+          tableWrap(el("table", { class: "ledger compact tbl-usage" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", { class: "hide-sm" }, "Version"), el("th", { class: "right" }, "Loads"))),
             el("tbody", {}, ...usage.map((u, i) => el("tr", { class: "row" },
               el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-              el("td", { class: "name trunc", title: u.skill_name }, u.skill_name),
-              el("td", { class: "num col-fit" }, u.skill_version || "—"),
-              el("td", { class: "num right col-fit" }, u.n === 1 ? "1 load" : `${u.n} loads`),
+              el("td", { class: "name cell-trunc", title: u.skill_name }, u.skill_name),
+              el("td", { class: "num hide-sm cell-trunc", title: u.skill_version || "" }, u.skill_version || "—"),
+              el("td", { class: "num right" }, u.n === 1 ? "1 load" : `${u.n} loads`),
             )))))),
       ),
     );
@@ -660,8 +662,13 @@ function errorPanel(e) {
 }
 
 // ---------- skills ----------
-function tagChips(tags) {
-  return el("div", { class: "chips" }, ...tags.map((t) => el("span", { class: "chip", title: `tag: ${t}` }, t)));
+function tagChips(tags, max = Infinity) {
+  const list = tags || [];
+  const shown = list.slice(0, max);
+  const rest = list.length - shown.length;
+  return el("div", { class: "chips" },
+    ...shown.map((t) => el("span", { class: "chip", title: `tag: ${t}` }, t)),
+    rest > 0 ? el("span", { class: "chip more", title: list.join(", ") }, `+${rest}`) : null);
 }
 
 async function viewSkills(app) {
@@ -699,10 +706,10 @@ async function viewSkills(app) {
     const menu = el("nav", { class: "side-menu", "aria-label": "Browse by category, source, or tag" });
     const drawMenu = () => {
       const catBtn = (label, value, count) =>
-        el("button", { class: `side-link${activeCat === value ? " on" : ""}`, "aria-pressed": activeCat === value ? "true" : "false", onclick: () => { activeCat = activeCat === value ? "" : value; drawMenu(); draw(); } },
+        el("button", { class: `side-link${activeCat === value ? " on" : ""}`, title: label, "aria-pressed": activeCat === value ? "true" : "false", onclick: () => { activeCat = activeCat === value ? "" : value; drawMenu(); draw(); } },
           el("span", {}, label), el("span", { class: "side-count num" }, String(count)));
       const srcBtn = (s) => {
-        const label = s.author ? `${s.author}` : (s.url.length > 18 ? s.url.slice(0, 18) + "…" : s.url);
+        const label = s.author ? `${s.author}` : s.url;
         return el("button", { class: `side-link${activeSource === String(s.id) ? " on" : ""}`, title: s.url, "aria-pressed": activeSource === String(s.id) ? "true" : "false", onclick: () => { activeSource = activeSource === String(s.id) ? "" : String(s.id); drawMenu(); draw(); } },
           el("span", {}, label), el("span", { class: "side-count num" }, String(sourceCount(s.id))));
       };
@@ -716,7 +723,7 @@ async function viewSkills(app) {
         ...sourceNodes,
         el("div", { class: "side-head" }, "Tags"),
         ...tags.filter((t) => t.skill_count > 0).map((t) =>
-          el("button", { class: `side-link${activeTags.has(t.name) ? " on" : ""}`, "aria-pressed": activeTags.has(t.name) ? "true" : "false", onclick: () => { activeTags.has(t.name) ? activeTags.delete(t.name) : activeTags.add(t.name); drawMenu(); draw(); } },
+          el("button", { class: `side-link${activeTags.has(t.name) ? " on" : ""}`, title: t.name, "aria-pressed": activeTags.has(t.name) ? "true" : "false", onclick: () => { activeTags.has(t.name) ? activeTags.delete(t.name) : activeTags.add(t.name); drawMenu(); draw(); } },
             el("span", {}, t.name), el("span", { class: "side-count num" }, String(t.skill_count)))),
       );
     };
@@ -803,14 +810,15 @@ async function viewSkills(app) {
           out.push(el("tr", { class: "row", tabindex: "0", onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
             canEdit ? el("td", { class: "cell-check" }, box) : null,
             el("td", { class: "name-cell" },
-              el("span", { class: "name" }, s.name,
-                s.upstream_status === "removed" ? el("span", { class: "pill flag", style: "margin-left:8px", title: "Removed from upstream source" }, "removed upstream") : null,
-                s.local_modified ? el("span", { class: "pill pending", style: "margin-left:8px", title: "Locally edited since last upstream sync" }, "local edits") : null),
-              s.description ? el("span", { class: "row-desc" }, s.description) : null),
-            el("td", { class: "tags-cell" }, tagChips(s.tags || [])),
-            el("td", { class: "num col-fit" }, s.current_semver || "—"),
-            el("td", { class: "col-fit" }, pill(s.status)),
-            el("td", { class: "num col-fit right" }, s.updated_at?.slice(0, 10) || ""),
+              el("span", { class: "name" },
+                el("span", { class: "name-text", title: s.name }, s.name),
+                s.upstream_status === "removed" ? el("span", { class: "pill flag", title: "Removed from upstream source" }, "removed upstream") : null,
+                s.local_modified ? el("span", { class: "pill pending", title: "Locally edited since last upstream sync" }, "local edits") : null),
+              s.description ? el("span", { class: "row-desc", title: s.description }, s.description) : null),
+            el("td", { class: "tags-cell hide-md" }, tagChips(s.tags || [], 2)),
+            el("td", { class: "num col-ver hide-sm cell-trunc", title: s.current_semver || "" }, s.current_semver || "—"),
+            el("td", { class: "col-status" }, pill(s.status)),
+            el("td", { class: "num col-upd right hide-sm" }, s.updated_at?.slice(0, 10) || ""),
             canEdit ? el("td", { class: "col-act" }, del) : null));
         }
       }
@@ -833,10 +841,10 @@ async function viewSkills(app) {
             el("thead", {}, el("tr", {},
               canEdit ? el("th", { class: "cell-check" }) : null,
               el("th", {}, "Skill"),
-              el("th", { class: "tags-cell" }, "Tags"),
-              el("th", { class: "col-fit" }, "Version"),
-              el("th", { class: "col-fit" }, "Status"),
-              el("th", { class: "col-fit right" }, "Updated"),
+              el("th", { class: "tags-cell hide-md" }, "Tags"),
+              el("th", { class: "col-ver hide-sm" }, "Version"),
+              el("th", { class: "col-status" }, "Status"),
+              el("th", { class: "col-upd right hide-sm" }, "Updated"),
               canEdit ? el("th", { class: "col-act" }, "") : null)),
             tableBody)))),
     );
@@ -902,12 +910,12 @@ async function viewSkillDetail(app, name) {
 
     const versionRows = s.versions.map((v, i) => el("tr", { class: "row" },
       el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-      el("td", { class: "name" }, v.semver),
+      el("td", { class: "name cell-trunc", title: v.semver }, v.semver),
       el("td", {}, pill(v.status)),
-      el("td", { class: "num" }, `lint ${v.lint_score}`),
-      el("td", { class: "muted" }, v.author_kind),
+      el("td", { class: "num hide-sm cell-trunc" }, `lint ${v.lint_score}`),
+      el("td", { class: "muted hide-sm hide-split-narrow cell-trunc" }, v.author_kind),
       el("td", { class: "right" },
-        v.status === "pending" && isAdmin() ? el("span", { style: "display:flex;gap:4px;justify-content:flex-end" },
+        v.status === "pending" && isAdmin() ? el("div", { class: "row-actions" },
           el("button", { class: "btn small primary", onclick: async () => { await api(`/api/versions/${v.id}/approve`, { method: "POST", body: "{}" }); toast(`Approved ${v.semver}`); render(); } }, "Approve"),
           el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${v.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${v.semver}`); render(); } }, "Reject"),
         ) : v.id === s.current_version_id ? el("span", { class: "pill published" }, "current") : "")));
@@ -974,7 +982,7 @@ async function viewSkillDetail(app, name) {
     if (s.upstream_url || s.upstream_path) {
       kvRows.push(
         el("dt", {}, "Upstream"),
-        el("dd", { class: "mono", style: "word-break:break-all" },
+        el("dd", { class: "mono" },
           safeHttpUrl(s.upstream_url)
             ? el("a", { href: s.upstream_url, target: "_blank", rel: "noopener noreferrer" }, s.upstream_path || s.upstream_url)
             : (s.upstream_path || s.upstream_url)),
@@ -1000,31 +1008,31 @@ async function viewSkillDetail(app, name) {
         ),
         el("div", { class: "panel" },
           el("h2", {}, "Versions"),
-          tableWrap(el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Version"), el("th", {}, "State"), el("th", {}, "Lint"), el("th", {}, "Author"), el("th", { class: "right" }))),
+          tableWrap(el("table", { class: "ledger compact tbl-versions" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Version"), el("th", {}, "State"), el("th", { class: "hide-sm" }, "Lint"), el("th", { class: "hide-sm hide-split-narrow" }, "Author"), el("th", { class: "right" }, ""))),
             el("tbody", {}, ...versionRows)))),
       ),
     );
     if (s.current) {
-      const parts = [el("h2", {}, "Instructions"), el("pre", { class: "code" }, s.current.body)];
+      const parts = [el("h2", {}, "Instructions"), el("pre", { class: "code instructions-pre" }, s.current.body)];
       if (s.current.files?.length) {
         parts.push(el("h3", {}, "Bundled files"));
-        parts.push(tableWrap(el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", { class: "col-fit" }, "Size"), el("th", { class: "right col-fit" }, "SHA-256"))),
+        parts.push(tableWrap(el("table", { class: "ledger compact tbl-files" },
+          el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", { class: "right" }, "Size"), el("th", { class: "right hide-sm" }, "SHA-256"))),
           el("tbody", {}, ...s.current.files.map((f) =>
             el("tr", { class: "row", tabindex: "0", onclick: () => openFileViewer(name, s.current_version_id, f), onkeydown: (e) => { if (e.key === "Enter") openFileViewer(name, s.current_version_id, f); } },
-              el("td", { class: "name" }, f.path),
-              el("td", { class: "num col-fit" }, f.size + " B"),
-              el("td", { class: "num right col-fit", title: f.sha256 }, f.sha256.slice(0, 12) + "…")))))));
+              el("td", { class: "name cell-trunc", title: f.path }, f.path),
+              el("td", { class: "num right" }, f.size + " B"),
+              el("td", { class: "num right hide-sm cell-trunc", title: f.sha256 }, f.sha256.slice(0, 12) + "…")))))));
       }
       if (s.current.lint_report?.length) {
         parts.push(el("h3", {}, "Lint report"));
-        parts.push(tableWrap(el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", { class: "col-fit" }, "Level"), el("th", { class: "col-fit" }, "Field"), el("th", {}, "Message"))),
+        parts.push(tableWrap(el("table", { class: "ledger compact tbl-lint" },
+          el("thead", {}, el("tr", {}, el("th", {}, "Level"), el("th", {}, "Field"), el("th", {}, "Message"))),
           el("tbody", {}, ...s.current.lint_report.map((d) =>
             el("tr", {},
-              el("td", { class: "col-fit" }, pill(d.level === "error" ? "flag" : "pending")),
-              el("td", { class: "name col-fit" }, d.field || "—"),
+              el("td", {}, pill(d.level === "error" ? "flag" : "pending")),
+              el("td", { class: "name cell-trunc", title: d.field || "" }, d.field || "—"),
               el("td", { class: "wrap-cell" }, d.message)))))));
       }
       app.append(el("div", { class: "panel" }, ...parts));
@@ -1072,17 +1080,20 @@ async function viewPending(app) {
       el("div", { class: "page-head" }, el("h1", {}, "Pending approval"), el("span", { class: "count" }, `${rows.length} waiting`)),
       rows.length === 0
         ? el("div", { class: "panel" }, el("div", { class: "empty" }, el("strong", {}, "Queue is clear"), "Versions written by client tokens land here before agents can see them."))
-        : el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", {}, "Author token"), el("th", {}, "Lint"), el("th", { class: "right" }, "Actions"))),
-            el("tbody", {}, ...rows.map((r, i) => el("tr", {},
-              el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-              el("td", { class: "name", style: "cursor:pointer", onclick: () => { state.skill = r.skill; state.page = "skills"; render(); } }, r.skill),
-              el("td", { class: "num" }, r.semver),
-              el("td", { class: "muted" }, r.token_name || "—"),
-              el("td", { class: "num" }, String(r.lint_score)),
-              el("td", { class: "right" }, el("div", { class: "row-actions" },
-                el("button", { class: "btn small primary", onclick: async () => { await api(`/api/versions/${r.id}/approve`, { method: "POST", body: "{}" }); toast(`Approved ${r.skill} ${r.semver}`); render(); } }, "Approve"),
-                el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${r.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${r.skill} ${r.semver}`); render(); } }, "Reject")))))))));
+        : el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-pending" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", { class: "hide-sm" }, "Author token"), el("th", { class: "hide-sm right" }, "Lint"), el("th", { class: "right" }, "Actions"))),
+            el("tbody", {}, ...rows.map((r, i) => {
+              const openSkill = () => { state.skill = r.skill; state.page = "skills"; render(); };
+              return el("tr", {},
+                el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
+                el("td", { class: "name cell-trunc", title: r.skill, style: "cursor:pointer", tabindex: "0", onclick: openSkill, onkeydown: (e) => { if (e.key === "Enter") openSkill(); } }, r.skill),
+                el("td", { class: "num cell-trunc", title: r.semver }, r.semver),
+                el("td", { class: "muted hide-sm cell-trunc", title: r.token_name || "" }, r.token_name || "—"),
+                el("td", { class: "num hide-sm right" }, String(r.lint_score)),
+                el("td", { class: "right" }, el("div", { class: "row-actions" },
+                  el("button", { class: "btn small primary", onclick: async () => { await api(`/api/versions/${r.id}/approve`, { method: "POST", body: "{}" }); toast(`Approved ${r.skill} ${r.semver}`); render(); } }, "Approve"),
+                  el("button", { class: "btn small danger", onclick: async () => { await api(`/api/versions/${r.id}/reject`, { method: "POST", body: "{}" }); toast(`Rejected ${r.skill} ${r.semver}`); render(); } }, "Reject"))));
+            })))));
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
 
@@ -1114,8 +1125,8 @@ async function viewTaxonomy(app) {
 
     // a category's member chips, aligned under the same anatomy as collections
     const catMembers = (c) => skills.filter((s) => s.category_id === c.id);
-    const memberChips = (items) => items.length
-      ? el("td", { class: "col-desc" }, el("div", { class: "chips" }, ...items.slice(0, 4).map((s) => el("button", { class: "chip link", onclick: () => { state.skill = s.name; state.page = "skills"; location.hash = "skills"; render(); } }, s.name)), items.length > 4 ? el("span", { class: "chip more" }, `+${items.length - 4}`) : ""))
+    const memberChips = (items, max = 4) => items.length
+      ? el("td", { class: "col-desc" }, el("div", { class: "chips" }, ...items.slice(0, max).map((s) => el("button", { class: "chip link", title: s.name, onclick: () => { state.skill = s.name; state.page = "skills"; location.hash = "skills"; render(); } }, s.name)), items.length > max ? el("span", { class: "chip more", title: items.map((s) => s.name).join(", ") }, `+${items.length - max}`) : ""))
       : el("td", { class: "col-desc muted" }, "—");
     const countCell = (n, onclick, title) => el("td", { class: "num right" },
       onclick && n > 0
@@ -1126,19 +1137,19 @@ async function viewTaxonomy(app) {
       const items = catMembers(c);
       return el("tr", {},
         el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-        el("td", { class: "name" }, c.name),
-        memberChips(items),
+        el("td", { class: "name", title: c.name }, c.name),
+        memberChips(items, 3),
         countCell(items.length, () => openCat(c.id)));
     };
     const colRow = (c, i) => el("tr", {},
       el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-      el("td", { class: "name" }, c.name),
-      memberChips(c.skill_ids.map((id) => ({ id, name: nameOf(id) }))),
+      el("td", { class: "name", title: c.name }, c.name),
+      memberChips(c.skill_ids.map((id) => ({ id, name: nameOf(id) })), 1),
       countCell(c.skill_ids.length));
     const tagRow = (t, i) => el("tr", {},
       el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-      el("td", {}, el("button", { class: "chip link", onclick: () => openTag(t.name) }, t.name)),
-      memberChips(skills.filter((s) => (s.tags || []).includes(t.name)).map((s) => ({ id: s.id, name: s.name }))),
+      el("td", {}, el("button", { class: "chip link", title: t.name, onclick: () => openTag(t.name) }, t.name)),
+      memberChips(skills.filter((s) => (s.tags || []).includes(t.name)).map((s) => ({ id: s.id, name: s.name })), 1),
       countCell(t.skill_count, () => openTag(t.name)));
 
     app.replaceChildren(
@@ -1149,7 +1160,7 @@ async function viewTaxonomy(app) {
         isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New category"), catName), el("button", { class: "btn primary", onclick: addCat }, "Add")) : null,
         cats.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No categories yet"), "Add one above, or let the AI desk sort skills for you.") :
         tableWrap(el("table", { class: "ledger fixed" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Category"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
+          el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Category"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
           el("tbody", {}, ...cats.map(catRow))))),
       el("div", { class: "split" },
         el("div", { class: "panel" }, el("h2", {}, "Collections"),
@@ -1157,14 +1168,14 @@ async function viewTaxonomy(app) {
           isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New collection"), colName), el("button", { class: "btn primary", onclick: addCol }, "Add")) : null,
           cols.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No collections yet"), "A collection is a named bundle of skills you assign as one unit.") :
           tableWrap(el("table", { class: "ledger fixed" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Collection"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Collection"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
             el("tbody", {}, ...cols.map(colRow))))),
         el("div", { class: "panel" }, el("h2", {}, "Tags"),
           el("p", { class: "muted", style: "margin:4px 0 16px" }, "Cross-cutting labels — a skill can carry many, and agents can search by them over MCP."),
           isEditorOrAdmin() ? el("div", { class: "form-row" }, el("div", {}, el("label", {}, "New tag"), tagName), el("button", { class: "btn primary", onclick: addTag }, "Add")) : null,
           tags.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tags yet"), "Tags like pdf or onboarding cut across categories.") :
           tableWrap(el("table", { class: "ledger fixed" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Tag"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Tag"), el("th", { class: "col-desc" }, "Skills"), el("th", { class: "right" }, "Count"))),
             el("tbody", {}, ...tags.map(tagRow)))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -1199,12 +1210,12 @@ async function viewTokens(app) {
     };
     const tokenRows = (list) => list.map((t, i) => el("tr", { class: "row", tabindex: "0", onclick: () => { state.token = t.id; render(); }, onkeydown: (e) => { if (e.key === "Enter") { state.token = t.id; render(); } } },
       el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-      el("td", { class: "name" }, t.name),
-      isAdmin() ? el("td", { class: "muted" }, t.owner_email || "—") : null,
-      el("td", { class: "num" }, t.prefix + "…"),
-      el("td", { class: "num" }, t.scopes.join(" + ")),
-      el("td", {}, t.revoked_at ? el("span", { class: "pill deprecated" }, "revoked") : el("span", { class: "pill published" }, "active")),
-      el("td", { class: "num right" }, t.expires_at ? `exp ${t.expires_at.slice(0, 10)}` : (t.last_used_at || "never"))));
+      el("td", { class: "name cell-trunc", title: t.name }, t.name),
+      isAdmin() ? el("td", { class: "muted col-owner hide-md cell-trunc", title: t.owner_email || "" }, t.owner_email || "—") : null,
+      el("td", { class: "num col-prefix hide-sm cell-trunc" }, t.prefix + "…"),
+      el("td", { class: "num col-scopes hide-md cell-trunc", title: t.scopes.join(" + ") }, t.scopes.join(" + ")),
+      el("td", { class: "col-state" }, t.revoked_at ? el("span", { class: "pill deprecated" }, "revoked") : el("span", { class: "pill published" }, "active")),
+      el("td", { class: "num right col-when hide-sm cell-trunc", title: t.expires_at || t.last_used_at || "never" }, t.expires_at ? `exp ${t.expires_at.slice(0, 10)}` : (t.last_used_at ? t.last_used_at.slice(0, 16) : "never"))));
     const tableBody = el("tbody", {}, ...tokenRows(tokens));
 
     app.replaceChildren(
@@ -1219,8 +1230,8 @@ async function viewTokens(app) {
         created),
         el("div", { class: "panel" }, el("h2", {}, "Issued"),
           tokens.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No tokens yet"), "Issue one per project or machine, then assign what it may see.") :
-          el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Client"), isAdmin() ? el("th", {}, "Owner") : null, el("th", {}, "Prefix"), el("th", {}, "Scopes"), el("th", {}, "State"), el("th", { class: "right" }, "Expires / Last used"))),
+          el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-tokens" },
+            el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Client"), isAdmin() ? el("th", { class: "col-owner hide-md" }, "Owner") : null, el("th", { class: "col-prefix hide-sm" }, "Prefix"), el("th", { class: "col-scopes hide-md" }, "Scopes"), el("th", { class: "col-state" }, "State"), el("th", { class: "right col-when hide-sm" }, "Expires / Used"))),
             tableBody))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -1270,9 +1281,9 @@ async function viewTokenDetail(app, tokenId) {
 
     const assignRows = assigns.map((a) =>
       el("tr", {},
-        el("td", { class: "muted" }, a.kind),
-        el("td", { class: "name" }, a.target_name || "#" + a.target_id),
-        el("td", { class: "num" }, a.pin),
+        el("td", { class: "muted cell-trunc" }, a.kind),
+        el("td", { class: "name cell-trunc", title: a.target_name || "#" + a.target_id }, a.target_name || "#" + a.target_id),
+        el("td", { class: "num cell-trunc", title: a.pin }, a.pin),
         el("td", { class: "right" },
           el("button", { class: "btn small danger", onclick: async () => {
             await api("/api/tokens/" + tokenId + "/assignments/" + a.id, { method: "DELETE" });
@@ -1291,22 +1302,22 @@ async function viewTokenDetail(app, tokenId) {
         el("button", { class: "btn primary", onclick: assign }, "Assign")),
       assigns.length === 0
         ? el("div", { class: "empty" }, el("strong", {}, "Nothing assigned"), "This token currently sees no skills.")
-        : tableWrap(el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Version policy"), el("th", { class: "right" }))),
+        : tableWrap(el("table", { class: "ledger compact tbl-assigns" },
+            el("thead", {}, el("tr", {}, el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Policy"), el("th", { class: "right" }, ""))),
             el("tbody", {}, ...assignRows))));
 
     const previewRows = preview.map((p, i) =>
       el("tr", {},
         el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-        el("td", { class: "name" }, p.name),
-        el("td", { class: "num" }, p.semver),
-        el("td", { class: "num right" }, p.pin)));
+        el("td", { class: "name cell-trunc", title: p.name }, p.name),
+        el("td", { class: "num cell-trunc", title: p.semver }, p.semver),
+        el("td", { class: "num right cell-trunc", title: p.pin }, p.pin)));
 
     const previewPanel = el("div", { class: "panel" },
       el("h2", {}, "What this token sees"),
       preview.length === 0
         ? el("div", { class: "empty" }, el("strong", {}, "Nothing yet"), "Assign a category, collection or individual skill above.")
-        : tableWrap(el("table", { class: "ledger" },
+        : tableWrap(el("table", { class: "ledger compact tbl-preview" },
             el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", { class: "right" }, "Policy"))),
             el("tbody", {}, ...previewRows))));
 
@@ -1341,7 +1352,7 @@ function previewStatusPill(r) {
   }
   if (r.status === "conflict") return el("span", { class: "pill flag", title: r.conflict_reason || "Name collision" }, "conflict");
   if (r.status === "adoptable") return el("span", { class: "pill pending", title: "Existing unlinked import — enable 'Adopt unlinked' to link" }, "adopt");
-  if (r.status === "update") return el("span", { class: "pill pending", title: r.local_modified ? "Updated upstream (skill has local edits; will land pending)" : "Updated upstream" }, r.local_modified ? "update (local edits)" : "update");
+  if (r.status === "update") return el("span", { class: "pill pending", title: r.local_modified ? "Updated upstream (skill has local edits; will land pending)" : "Updated upstream" }, r.local_modified ? "update*" : "update");
   if (r.status === "unchanged") return el("span", { class: "pill draft" }, "unchanged");
   return el("span", { class: "pill published" }, "new");
 }
@@ -1375,7 +1386,7 @@ function sourceSettingsDialog(s, onSaved) {
   const backdrop = el("div", { class: "backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
     el("div", { class: "modal" },
       el("h2", { style: "margin-bottom:8px" }, "Source settings"),
-      el("p", { class: "muted mono", style: "font-size:0.8125rem;margin:0 0 16px;word-break:break-all" }, s.url),
+      el("p", { class: "muted mono", style: "font-size:0.8125rem;margin:0 0 16px;overflow-wrap:anywhere" }, s.url),
       el("div", { class: "form-row" },
         el("div", {}, el("label", {}, "Author"), author),
         el("div", {}, el("label", {}, "Name prefix"), prefix)),
@@ -1463,14 +1474,14 @@ async function viewSources(app) {
         });
         report.replaceChildren(
           el("h3", { style: "margin-top:16px" }, `Preview — ${rows.length} skill${rows.length === 1 ? "" : "s"} found, nothing stored`),
-          tableWrap(el("table", { class: "ledger" },
+          tableWrap(el("table", { class: "ledger compact tbl-src-preview" },
             el("thead", {}, el("tr", {},
               el("th", { class: "cell-check" }, selAll),
               el("th", {}, "Skill"),
-              el("th", {}, "Category"),
-              el("th", {}, "Tags"),
-              el("th", { class: "col-fit" }, "Version"),
-              el("th", { class: "right col-fit" }, "Status"))),
+              el("th", { class: "hide-sm" }, "Category"),
+              el("th", { class: "hide-md tags-cell" }, "Tags"),
+              el("th", { class: "hide-sm" }, "Version"),
+              el("th", { class: "right" }, "Status"))),
             el("tbody", {}, ...rows.map((r) => {
               const disabled = r.status === "conflict";
               const box = el("input", {
@@ -1488,13 +1499,13 @@ async function viewSources(app) {
               return el("tr", {},
                 el("td", { class: "cell-check" }, box),
                 el("td", { class: "name-cell" },
-                  el("span", { class: "name" }, displayName),
-                  r.upstream_path && r.upstream_path !== "." ? el("span", { class: "row-desc mono" }, r.upstream_path) : null,
-                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)" }, r.conflict_reason) : null),
-                el("td", { class: "mono" }, r.category || "—"),
-                el("td", { class: "tags-cell" }, tagChips(r.tags || [])),
-                el("td", { class: "num col-fit" }, r.version || "auto"),
-                el("td", { class: "right col-fit" }, previewStatusPill(r)));
+                  el("span", { class: "name" }, el("span", { class: "name-text", title: displayName }, displayName)),
+                  r.upstream_path && r.upstream_path !== "." ? el("span", { class: "row-desc mono", title: r.upstream_path }, r.upstream_path) : null,
+                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)", title: r.conflict_reason }, r.conflict_reason) : null),
+                el("td", { class: "mono hide-sm cell-trunc", title: r.category || "" }, r.category || "—"),
+                el("td", { class: "tags-cell hide-md" }, tagChips(r.tags || [], 2)),
+                el("td", { class: "num hide-sm cell-trunc" }, r.version || "auto"),
+                el("td", { class: "right" }, previewStatusPill(r)));
             })),
           )),
           importBtn);
@@ -1572,38 +1583,56 @@ async function viewSources(app) {
             `${sum.new || 0} new · ${sum.update || 0} updated · ${sum.unchanged || 0} unchanged · ${sum.adoptable || 0} adoptable · ${sum.conflict || 0} conflict · ${sum.removed || 0} removed`),
         ];
         if (res.items.length) {
-          parts.push(tableWrap(el("table", { class: "ledger" },
+          const checkSelAll = el("input", { type: "checkbox", "aria-label": "Select all update items" });
+          const eligibleItems = res.items.filter((r) => r.status !== "conflict" && r.status !== "unchanged");
+          const syncCheckSelAll = () => {
+            checkSelAll.checked = eligibleItems.length > 0 && eligibleItems.every((r) => sel.has(r.name));
+            checkSelAll.disabled = eligibleItems.length === 0;
+          };
+          checkSelAll.addEventListener("change", () => {
+            if (checkSelAll.checked) eligibleItems.forEach((r) => sel.add(r.name));
+            else sel.clear();
+            checkPanel.querySelectorAll('input[type="checkbox"][data-check-skill]').forEach((b) => {
+              if (!b.disabled) b.checked = checkSelAll.checked;
+            });
+            syncApplyBtn();
+          });
+          syncCheckSelAll();
+          parts.push(tableWrap(el("table", { class: "ledger compact tbl-src-check" },
             el("thead", {}, el("tr", {},
-              el("th", { class: "cell-check" }),
+              el("th", { class: "cell-check" }, checkSelAll),
               el("th", {}, "Skill"),
-              el("th", {}, "Category"),
-              el("th", { class: "col-fit" }, "Current"),
-              el("th", { class: "right col-fit" }, "Status"))),
+              el("th", { class: "hide-sm" }, "Category"),
+              el("th", { class: "hide-sm" }, "Current"),
+              el("th", { class: "right" }, "Status"))),
             el("tbody", {}, ...res.items.map((r) => {
               const disabled = r.status === "conflict" || r.status === "unchanged";
-              const box = el("input", { type: "checkbox", checked: sel.has(r.name) ? true : null, disabled: disabled ? true : null });
-              box.addEventListener("change", () => { box.checked ? sel.add(r.name) : sel.delete(r.name); syncApplyBtn(); });
+              const box = el("input", { type: "checkbox", "aria-label": `Select ${r.name}`, "data-check-skill": r.name, checked: sel.has(r.name) ? true : null, disabled: disabled ? true : null });
+              box.addEventListener("change", () => { box.checked ? sel.add(r.name) : sel.delete(r.name); syncApplyBtn(); syncCheckSelAll(); });
+              const dName = r.target_name || r.name;
               return el("tr", {},
                 el("td", { class: "cell-check" }, box),
                 el("td", { class: "name-cell" },
-                  el("span", { class: "name" }, r.target_name || r.name),
-                  r.upstream_path ? el("span", { class: "row-desc mono" }, r.upstream_path) : null,
-                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)" }, r.conflict_reason) : null),
-                el("td", { class: "mono" }, r.category || "—"),
-                el("td", { class: "num col-fit" }, r.existing_semver || "—"),
-                el("td", { class: "right col-fit" }, previewStatusPill(r)));
+                  el("span", { class: "name" }, el("span", { class: "name-text", title: dName }, dName)),
+                  r.upstream_path ? el("span", { class: "row-desc mono", title: r.upstream_path }, r.upstream_path) : null,
+                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)", title: r.conflict_reason }, r.conflict_reason) : null),
+                el("td", { class: "mono hide-sm cell-trunc", title: r.category || "" }, r.category || "—"),
+                el("td", { class: "num hide-sm cell-trunc" }, r.existing_semver || "—"),
+                el("td", { class: "right" }, previewStatusPill(r)));
             })))));
           parts.push(applyBtn);
         }
         if (res.removed?.length) {
           parts.push(el("h3", { style: "margin-top:24px" }, "Removed from upstream (kept locally)"));
-          parts.push(tableWrap(el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", {}, "Skill"), el("th", {}, "Last path"), el("th", { class: "right col-fit" }, "Version"))),
-            el("tbody", {}, ...res.removed.map((rm) =>
-              el("tr", { class: "row", onclick: () => { state.page = "skills"; state.skill = rm.name; location.hash = "skills"; render(); } },
-                el("td", { class: "name" }, rm.name),
-                el("td", { class: "mono" }, rm.upstream_path || "—"),
-                el("td", { class: "num right col-fit" }, rm.current_semver || "—")))))));
+          parts.push(tableWrap(el("table", { class: "ledger compact tbl-src-removed" },
+            el("thead", {}, el("tr", {}, el("th", {}, "Skill"), el("th", {}, "Last path"), el("th", { class: "right" }, "Version"))),
+            el("tbody", {}, ...res.removed.map((rm) => {
+              const openRm = () => { state.page = "skills"; state.skill = rm.name; location.hash = "skills"; render(); };
+              return el("tr", { class: "row", tabindex: "0", onclick: openRm, onkeydown: (e) => { if (e.key === "Enter") openRm(); } },
+                el("td", { class: "name cell-trunc", title: rm.name }, rm.name),
+                el("td", { class: "mono cell-trunc", title: rm.upstream_path || "" }, rm.upstream_path || "—"),
+                el("td", { class: "num right", title: rm.current_semver || "" }, rm.current_semver || "—"));
+            })))));
         }
         checkPanel.replaceChildren(el("div", { class: "panel" }, ...parts));
       } catch (e) {
@@ -1613,24 +1642,28 @@ async function viewSources(app) {
 
     const sourceRows = (list) => list.map((s, i) => {
       const canSync = isAdmin() || s.kind !== "local";
+      const policyText = `${s.sync_mode || "all"}${s.require_approval ? " · review" : ""}${s.auto_refresh_hours ? ` · ${s.auto_refresh_hours}h` : ""}`;
+      const statusText = s.last_status || "never run";
+      const metaText = [
+        s.author ? `author:${s.author}` : null,
+        s.ref ? `ref:${s.ref}` : null,
+        s.name_prefix ? `prefix:${s.name_prefix}` : null,
+        s.last_commit ? String(s.last_commit).slice(0, 8) : null,
+      ].filter(Boolean).join(" · ") || s.kind;
       return el("tr", {},
         el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
         el("td", { class: "name-cell", title: s.url },
-          el("span", { class: "name" }, s.url.length > 48 ? s.url.slice(0, 48) + "…" : s.url),
-          el("span", { class: "row-desc mono" }, [
-            s.author ? `author:${s.author}` : null,
-            s.ref ? `ref:${s.ref}` : null,
-            s.name_prefix ? `prefix:${s.name_prefix}` : null,
-            s.last_commit ? String(s.last_commit).slice(0, 8) : null,
-          ].filter(Boolean).join(" · ") || s.kind)),
-        el("td", { class: "num col-fit" },
-          el("button", { class: "btn small", onclick: () => { sessionStorage.setItem("skills_filter_source", String(s.id)); go("skills"); } }, `${s.skill_count ?? 0}`),
-          s.removed_count > 0 ? el("span", { class: "pill flag", style: "margin-left:4px" }, `${s.removed_count} removed`) : null),
-        el("td", { class: "num col-fit" }, `${s.sync_mode || "all"}${s.require_approval ? " · review" : ""}${s.auto_refresh_hours ? ` · ${s.auto_refresh_hours}h` : ""}`),
-        el("td", { class: "num col-fit" }, s.last_status || "never run"),
-        el("td", { class: "right" }, el("div", { class: "row-actions" },
-          canSync ? el("button", { class: "btn small", onclick: () => checkUpdates(s) }, "Check updates") : null,
-          canSync ? el("button", { class: "btn small", onclick: async () => {
+          el("span", { class: "name" },
+            el("span", { class: "name-text", title: s.url }, s.url),
+            s.removed_count > 0 ? el("span", { class: "pill flag", title: `${s.removed_count} removed upstream` }, `${s.removed_count} removed`) : null),
+          el("span", { class: "row-desc mono", title: metaText }, metaText)),
+        el("td", { class: "num hide-sm" },
+          el("button", { class: "btn small", onclick: () => { sessionStorage.setItem("skills_filter_source", String(s.id)); go("skills"); } }, `${s.skill_count ?? 0}`)),
+        el("td", { class: "num hide-md cell-trunc", title: policyText }, policyText),
+        el("td", { class: "num hide-md cell-trunc", title: statusText }, statusText),
+        el("td", { class: "right col-src-act" }, el("div", { class: "row-actions" },
+          canSync ? el("button", { class: "btn small", title: "Check for upstream updates", onclick: () => checkUpdates(s) }, "Check") : null,
+          canSync ? el("button", { class: "btn small", title: "Sync now", onclick: async () => {
             try {
               const r = await api(`/api/sources/${s.id}/run`, { method: "POST", body: "{}" });
               report.replaceChildren(formatReport(r));
@@ -1638,9 +1671,9 @@ async function viewSources(app) {
               const fresh = await api("/api/sources");
               renderSourcesBox(fresh);
             } catch (e) { toast(e.message, true); }
-          } }, "Sync now") : null,
-          isAdmin() ? el("button", { class: "btn small", onclick: () => sourceSettingsDialog(s, async () => renderSourcesBox(await api("/api/sources"))) }, "Settings") : null,
-          isAdmin() ? el("button", { class: "btn small danger", onclick: async () => {
+          } }, "Sync") : null,
+          isAdmin() ? el("button", { class: "btn small", title: "Source settings", onclick: () => sourceSettingsDialog(s, async () => renderSourcesBox(await api("/api/sources"))) }, "Settings") : null,
+          isAdmin() ? el("button", { class: "btn small danger", title: "Remove source", onclick: async () => {
             if (!(await confirmDialog("Remove this source?", "Skills imported from this source will be kept and detached (not deleted).", "Remove source"))) return;
             await api(`/api/sources/${s.id}`, { method: "DELETE", body: "{}" });
             toast("Source removed; skills kept");
@@ -1655,8 +1688,8 @@ async function viewSources(app) {
         return;
       }
       sourcesBox.replaceChildren(
-        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Source"), el("th", { class: "col-fit" }, "Skills"), el("th", { class: "col-fit" }, "Policy"), el("th", { class: "col-fit" }, "Last run"), el("th", { class: "right" }, "Actions"))),
+        el("div", { class: "table-wrap" }, el("table", { class: `ledger compact tbl-sources${isAdmin() ? "" : " is-editor"}` },
+          el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Source"), el("th", { class: "hide-sm" }, "Skills"), el("th", { class: "hide-md" }, "Policy"), el("th", { class: "hide-md" }, "Last run"), el("th", { class: "right col-src-act" }, "Actions"))),
           el("tbody", {}, ...sourceRows(list)))),
       );
     };
@@ -1958,13 +1991,13 @@ async function viewAiJobs(app, aiReady) {
           el("button", { class: "btn", disabled: !aiReady, title: aiReady ? null : "No AI endpoint configured — see Settings", onclick: () => run("improve_descriptions") }, "Improve descriptions"))),
       el("div", { class: "panel" }, el("h2", {}, "Jobs"),
         jobs.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No jobs yet"), "Run one above; results appear here with an Apply action.") :
-        tableWrap(el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Job"), el("th", {}, "State"), el("th", { class: "right" }, "When"))),
+        tableWrap(el("table", { class: "ledger compact tbl-jobs" },
+          el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Job"), el("th", {}, "State"), el("th", { class: "right hide-sm" }, "When"))),
           el("tbody", {}, ...jobs.map((j, i) => el("tr", { class: "row", tabindex: "0", onclick: () => openJob(j.id), onkeydown: (e) => { if (e.key === "Enter") openJob(j.id); } },
             el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-            el("td", { class: "mono" }, j.kind.replace(/_/g, " ")),
+            el("td", { class: "mono cell-trunc", title: j.kind.replace(/_/g, " ") }, j.kind.replace(/_/g, " ")),
             el("td", {}, pill(j.status === "done" ? "published" : j.status === "error" ? "flag" : "pending")),
-            el("td", { class: "num right" }, j.created_at))))))),
+            el("td", { class: "num right hide-sm cell-trunc", title: j.created_at }, j.created_at))))))),
       detail,
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -1998,16 +2031,16 @@ function renderJobResult(job) {
     };
     const rows = r.suggestions.map((s) =>
       el("tr", {},
-        el("td", { class: "name" }, s.skill),
+        el("td", { class: "name cell-trunc", title: s.skill }, s.skill),
         el("td", { class: "wrap-cell" }, s.description || s.category || s.error || "—"),
         el("td", { class: "right" }, applyButton(s))));
-    panel.append(tableWrap(el("table", { class: "ledger" },
+    panel.append(tableWrap(el("table", { class: "ledger tbl-job-result" },
       el("thead", {}, el("tr", {}, el("th", {}, "Skill"), el("th", {}, "Suggestion"), el("th", { class: "right" }, ""))),
       el("tbody", {}, ...rows))));
   } else if (r.duplicates?.length) {
-    panel.append(tableWrap(el("table", { class: "ledger" },
+    panel.append(tableWrap(el("table", { class: "ledger tbl-job-dupes" },
       el("thead", {}, el("tr", {}, el("th", {}, "Skill A"), el("th", {}, "Skill B"), el("th", {}, "Why"))),
-      el("tbody", {}, ...r.duplicates.map((d) => el("tr", {}, el("td", { class: "name" }, d.skill_a), el("td", { class: "name" }, d.skill_b), el("td", { class: "wrap-cell" }, d.reason)))))));
+      el("tbody", {}, ...r.duplicates.map((d) => el("tr", {}, el("td", { class: "name cell-trunc", title: d.skill_a }, d.skill_a), el("td", { class: "name cell-trunc", title: d.skill_b }, d.skill_b), el("td", { class: "wrap-cell" }, d.reason)))))));
   } else {
     panel.append(el("div", { class: "empty" }, el("strong", {}, "Nothing to change"), `Compared ${r.compared ?? 0} pairs; no suggestions came back.`));
   }
@@ -2083,12 +2116,12 @@ async function viewUsers(app) {
       };
       return el("tr", {},
         el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-        el("td", { class: "name-cell" }, el("span", { class: "name" }, u.display_name), el("span", { class: "row-desc" }, u.email)),
+        el("td", { class: "name-cell" }, el("span", { class: "name" }, el("span", { class: "name-text", title: u.display_name }, u.display_name)), el("span", { class: "row-desc", title: u.email }, u.email)),
         el("td", {}, roleSel),
-        el("td", {}, authBadges),
-        el("td", {}, u.groups?.length ? tagChips(u.groups) : el("span", { class: "muted" }, "—")),
-        el("td", {}, u.disabled_at ? el("span", { class: "pill deprecated" }, "disabled") : el("span", { class: "pill published" }, "active")),
-        el("td", { class: "num" }, u.last_login_at ? u.last_login_at.slice(0, 16) : "never"),
+        el("td", { class: "hide-md" }, authBadges),
+        el("td", { class: "tags-cell hide-lg" }, u.groups?.length ? tagChips(u.groups, 2) : el("span", { class: "muted" }, "—")),
+        el("td", { class: "hide-sm" }, u.disabled_at ? el("span", { class: "pill deprecated" }, "disabled") : el("span", { class: "pill published" }, "active")),
+        el("td", { class: "num hide-lg cell-trunc", title: u.last_login_at || "never" }, u.last_login_at ? u.last_login_at.slice(0, 10) : "never"),
         el("td", { class: "right" }, el("div", { class: "row-actions" },
           el("button", { class: "btn small", onclick: revokeSess, title: "Sign out all sessions" }, "Revoke"),
           el("button", { class: "btn small", onclick: toggleDisabled }, u.disabled_at ? "Enable" : "Disable"),
@@ -2131,8 +2164,8 @@ async function viewUsers(app) {
       el("div", { class: "panel" },
         el("h2", {}, "Accounts"),
         users.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No user accounts yet"), "Create one above or sign in with Pocket ID SSO.") :
-        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "User"), el("th", {}, "Role"), el("th", {}, "Auth"), el("th", {}, "Groups"), el("th", {}, "Status"), el("th", {}, "Last login"), el("th", { class: "right" }, "Actions"))),
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-users" },
+          el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "User"), el("th", {}, "Role"), el("th", { class: "hide-md" }, "Auth"), el("th", { class: "hide-lg" }, "Groups"), el("th", { class: "hide-sm" }, "Status"), el("th", { class: "hide-lg" }, "Last login"), el("th", { class: "right" }, "Actions"))),
           el("tbody", {}, ...userRows)))),
       el("div", { class: "panel" },
         el("h2", {}, "SSO group default assignments"),
@@ -2144,13 +2177,13 @@ async function viewUsers(app) {
           el("div", { style: "flex:0 0 130px" }, el("label", {}, "Pin"), gPin),
           el("button", { class: "btn primary", onclick: addGroupAssign }, "Assign")),
         groupAssigns.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No group defaults configured")) :
-        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-group-assigns" },
           el("thead", {}, el("tr", {}, el("th", {}, "Group"), el("th", {}, "Kind"), el("th", {}, "Target"), el("th", {}, "Pin"), el("th", { class: "right" }, ""))),
           el("tbody", {}, ...groupAssigns.map((g) => el("tr", {},
-            el("td", { class: "name" }, g.group_name),
-            el("td", { class: "muted" }, g.kind),
-            el("td", { class: "name" }, g.target_name || "#" + g.target_id),
-            el("td", { class: "num" }, g.pin),
+            el("td", { class: "name cell-trunc", title: g.group_name }, g.group_name),
+            el("td", { class: "muted cell-trunc" }, g.kind),
+            el("td", { class: "name cell-trunc", title: g.target_name || "#" + g.target_id }, g.target_name || "#" + g.target_id),
+            el("td", { class: "num cell-trunc", title: g.pin }, g.pin),
             el("td", { class: "right" }, el("button", { class: "btn small danger", onclick: async () => { await api(`/api/group-assignments/${g.id}`, { method: "DELETE", body: "{}" }); toast("Removed"); render(); } }, "Remove")))))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -2164,14 +2197,14 @@ async function viewAudit(app) {
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Audit log"), el("span", { class: "count" }, `${rows.length} entries`)),
       rows.length === 0 ? el("div", { class: "panel" }, el("div", { class: "empty" }, el("strong", {}, "The log is empty"), "Every publish, approval and assignment is recorded here.")) :
-      el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-        el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Action"), el("th", {}, "Actor"), el("th", {}, "Detail"), el("th", { class: "right" }, "When"))),
+      el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-audit" },
+        el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", { class: "hide-sm" }, "Actor"), el("th", { class: "hide-md" }, "Detail"), el("th", { class: "right" }, "When"))),
         el("tbody", {}, ...rows.map((a, i) => el("tr", {},
           el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-          el("td", { class: "mono" }, a.action),
-          el("td", { class: "muted" }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
-          el("td", { class: "desc", title: a.detail_json }, a.detail_json),
-          el("td", { class: "num right" }, a.ts)))))),
+          el("td", { class: "mono cell-trunc", title: a.action }, a.action),
+          el("td", { class: "muted hide-sm cell-trunc", title: a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}` }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
+          el("td", { class: "desc hide-md cell-trunc", title: a.detail_json }, a.detail_json),
+          el("td", { class: "num right cell-trunc", title: a.ts }, a.ts)))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -2215,7 +2248,7 @@ async function viewSettings(app) {
         const known = r.model_known === true ? " — configured model found" : r.model_known === false ? ` — configured model "${r.model_configured}" not in endpoint list` : "";
         aiResult.replaceChildren(el("div", { class: "notice" },
           `Connected in ${r.ms}ms · ${r.models.length} model${r.models.length === 1 ? "" : "s"} available${known}`,
-          r.models.length ? el("div", { class: "chip-row", style: "margin-top:8px" }, ...r.models.slice(0, 12).map((m) => el("span", { class: "chip mono" }, m))) : null));
+          r.models.length ? el("div", { class: "chips", style: "margin-top:8px" }, ...r.models.slice(0, 12).map((m) => el("span", { class: "chip mono" }, m))) : null));
       } catch (e) { aiResult.replaceChildren(errorPanel(e)); }
     };
 
@@ -2327,7 +2360,7 @@ async function viewSettings(app) {
           el("div", {}, el("label", {}, "Base URL ", srcTag(s.ai.source.base_url)), aiBaseUrl),
           el("div", {}, el("label", {}, "API key ", srcTag(s.ai.source.api_key)), aiApiKey),
           el("div", {}, el("label", {}, "Model ", srcTag(s.ai.source.model)), aiModel),
-          el("div", { style: "flex:0 0 190px" }, el("label", {}, "Thinking level ", srcTag(s.ai.source.thinking_level)), aiThinking)),
+          el("div", { style: "flex:0 0 228px" }, el("label", {}, "Thinking level ", srcTag(s.ai.source.thinking_level)), aiThinking)),
         el("div", { class: "checkline", style: "gap:8px;margin-top:12px" },
           el("button", { class: "btn", onclick: testAi }, "Test connection"),
           el("button", { class: "btn primary", onclick: saveAi }, "Save")),
