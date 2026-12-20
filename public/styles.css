@@ -805,7 +805,10 @@ tr.row:focus-within .row-del {
   min-width: 0;
   overflow-x: clip;
 }
-.panel + .panel {
+.panel + .panel,
+.panel + .split,
+.split + .panel,
+.split + .split {
   margin-top: var(--sp-3);
 }
 .panel h2 {
