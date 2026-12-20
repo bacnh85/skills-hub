@@ -8,8 +8,9 @@ import {
   rejectVersion,
   listVersionFiles,
   getVersionFile,
+  computeVersionContentHash,
 } from "../skills/service.ts";
-import { deleteSkills, undoDelete } from "../skills/manage.ts";
+import { deleteSkills, undoDelete, normalizeTag, mergeSkillTags } from "../skills/manage.ts";
 import { config, getSetting, setSetting, aiConfig, oidcConfig, effectiveBaseUrl } from "../config.ts";
 import { testOidcDiscovery } from "../oidc.ts";
 import { applyGroupDefaultsToToken } from "./auth.ts";
@@ -61,12 +62,22 @@ export function registerAdminRoutes(app: FastifyInstance) {
     scope.get("/api/skills", async (req) => {
       const actor = actorOf(req);
       const q = z
-        .object({ status: z.string().optional(), category_id: z.coerce.number().optional(), tag: z.string().optional(), q: z.string().optional() })
+        .object({
+          status: z.string().optional(),
+          category_id: z.coerce.number().optional(),
+          source_id: z.coerce.number().optional(),
+          tag: z.string().optional(),
+          q: z.string().optional(),
+        })
         .parse((req as any).query);
       let sql = `SELECT s.id, s.name, s.status, s.source, s.category_id, s.owner_user_id, c.name AS category, s.security_flags_json,
-        s.current_version_id, v.semver AS current_semver, json_extract(v.frontmatter_json, '$.description') AS description, s.updated_at
+        s.source_id, src.url AS source_url, src.author AS source_author, src.kind AS source_kind,
+        s.upstream_path, s.upstream_url, s.upstream_commit, s.upstream_content_hash, s.upstream_status,
+        s.current_version_id, v.semver AS current_semver, v.content_hash AS current_content_hash,
+        json_extract(v.frontmatter_json, '$.description') AS description, s.updated_at
         FROM skills s
         LEFT JOIN categories c ON c.id = s.category_id
+        LEFT JOIN sources src ON src.id = s.source_id
         LEFT JOIN skill_versions v ON v.id = s.current_version_id WHERE 1=1`;
       const args: any[] = [];
       if (!isEditorOrAdmin(actor)) {
@@ -79,6 +90,10 @@ export function registerAdminRoutes(app: FastifyInstance) {
       if (q.category_id) {
         sql += " AND s.category_id = ?";
         args.push(q.category_id);
+      }
+      if (q.source_id) {
+        sql += " AND s.source_id = ?";
+        args.push(q.source_id);
       }
       if (q.q) {
         sql += " AND s.name LIKE ?";
@@ -102,7 +117,18 @@ export function registerAdminRoutes(app: FastifyInstance) {
         if (!bySkill.has(t.skill_id)) bySkill.set(t.skill_id, []);
         bySkill.get(t.skill_id)!.push(t.name);
       }
-      return rows.map((r) => ({ ...r, tags: bySkill.get(r.id) ?? [] }));
+      return rows.map((r) => {
+        const curHash = r.current_content_hash ?? (r.current_version_id && r.source_id != null && r.upstream_content_hash ? computeVersionContentHash(r.current_version_id) : null);
+        const local_modified = Boolean(
+          r.source_id != null &&
+            r.upstream_content_hash &&
+            curHash &&
+            curHash !== r.upstream_content_hash,
+        );
+        const { upstream_content_hash: _drop, current_content_hash: _drop2, source_kind: srcKind, ...rest } = r;
+        const safeSourceUrl = !isAdmin(actor) && srcKind === "local" ? null : rest.source_url;
+        return { ...rest, source_url: safeSourceUrl, tags: bySkill.get(r.id) ?? [], local_modified };
+      });
     });
 
     scope.get("/api/skills/:name", async (req, reply) => {
@@ -122,6 +148,29 @@ export function registerAdminRoutes(app: FastifyInstance) {
       if (!isEditorOrAdmin(actor) && s.status !== "published") {
         return reply.code(404).send({ error: "not found" });
       }
+      const rawSource = s.source_id
+        ? (db.prepare("SELECT * FROM sources WHERE id = ?").get(s.source_id) as any) ?? null
+        : null;
+      let sourceRecord: any = null;
+      if (rawSource) {
+        if (isAdmin(actor)) {
+          sourceRecord = rawSource;
+        } else if (isEditorOrAdmin(actor)) {
+          sourceRecord = rawSource.kind === "local" ? { ...rawSource, url: null } : rawSource;
+        } else {
+          sourceRecord = { id: rawSource.id, kind: rawSource.kind, author: rawSource.author, ref: rawSource.ref };
+        }
+      }
+      const cur = s.current_version_id
+        ? (db.prepare("SELECT body, frontmatter_json, lint_report_json, content_hash FROM skill_versions WHERE id = ?").get(s.current_version_id) as any)
+        : null;
+      const curHash = cur?.content_hash ?? (s.current_version_id && s.source_id != null && s.upstream_content_hash ? computeVersionContentHash(s.current_version_id) : null);
+      const local_modified = Boolean(
+        s.source_id != null &&
+          s.upstream_content_hash &&
+          curHash &&
+          curHash !== s.upstream_content_hash,
+      );
       const tags = (
         db
           .prepare("SELECT t.name FROM skill_tags st JOIN tags t ON t.id = st.tag_id WHERE st.skill_id = ? ORDER BY t.name")
@@ -137,11 +186,10 @@ export function registerAdminRoutes(app: FastifyInstance) {
            ORDER BY v.created_at DESC, v.id DESC`,
         )
         .all(s.id);
-      const cur = s.current_version_id
-        ? (db.prepare("SELECT body, frontmatter_json, lint_report_json FROM skill_versions WHERE id = ?").get(s.current_version_id) as any)
-        : null;
       return {
         ...s,
+        source_record: sourceRecord,
+        local_modified,
         security_flags: JSON.parse(s.security_flags_json ?? "[]"),
         tags,
         versions,
@@ -321,7 +369,7 @@ export function registerAdminRoutes(app: FastifyInstance) {
         collections: one("SELECT COUNT(*) n FROM collections"),
         tags: one("SELECT COUNT(*) n FROM tags"),
         tokens: myTokens,
-        sources: isAdmin(actor) ? one("SELECT COUNT(*) n FROM sources WHERE enabled = 1") : 0,
+        sources: isEditorOrAdmin(actor) ? one("SELECT COUNT(*) n FROM sources WHERE enabled = 1") : 0,
         users: isAdmin(actor) ? one("SELECT COUNT(*) n FROM users WHERE disabled_at IS NULL") : 0,
         ai_configured: Boolean(aiConfig().base_url),
         oidc_enabled: Boolean(oidcConfig().enabled && oidcConfig().issuer && oidcConfig().client_id),
@@ -346,7 +394,7 @@ export function registerAdminRoutes(app: FastifyInstance) {
 
     scope.post("/api/tags", async (req, reply) => {
       const p = z.object({ name: z.string().min(1).max(48) }).parse(req.body);
-      const name = p.name.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+      const name = normalizeTag(p.name);
       if (!name) return reply.code(400).send({ error: "tag needs letters or digits" });
       const existing = db.prepare("SELECT id, name FROM tags WHERE name = ?").get(name) as any;
       if (existing) return existing;
@@ -443,17 +491,13 @@ export function registerAdminRoutes(app: FastifyInstance) {
         .parse(req.body);
       const s = db.prepare("SELECT id FROM skills WHERE name = ?").get(name) as any;
       if (!s) return reply.code(404).send({ error: "not found" });
-      if (p.category_id !== undefined) db.prepare("UPDATE skills SET category_id = ? WHERE id = ?").run(p.category_id, s.id);
+      if (p.category_id !== undefined) {
+        db.prepare("UPDATE skills SET category_id = ?, category_overridden = 1 WHERE id = ?").run(p.category_id, s.id);
+      }
       if (p.status) db.prepare("UPDATE skills SET status = ?, updated_at = datetime('now') WHERE id = ?").run(p.status, s.id);
       if (p.tags) {
         db.prepare("DELETE FROM skill_tags WHERE skill_id = ?").run(s.id);
-        for (const raw of p.tags) {
-          const t = String(raw).toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
-          if (!t) continue;
-          let row = db.prepare("SELECT id FROM tags WHERE name = ?").get(t) as any;
-          if (!row) row = db.prepare("INSERT INTO tags (name) VALUES (?)").run(t);
-          db.prepare("INSERT OR IGNORE INTO skill_tags (skill_id, tag_id) VALUES (?,?)").run(s.id, Number(row.lastInsertRowid ?? row.id));
-        }
+        mergeSkillTags(s.id, p.tags);
       }
       auditActor(actor, "skill.update", { name, ...p });
       return { ok: true };

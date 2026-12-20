@@ -1,12 +1,15 @@
 import { db } from "../db.ts";
-import { importFromUrl } from "../ingest/import.ts";
+import { syncSource } from "../ingest/import.ts";
 
 // In-process scheduler: refresh sources with auto_refresh_hours set. No cron dep.
 let started = false;
+let running = false;
 export function startSourceScheduler() {
   if (started) return;
   started = true;
   const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
     try {
       const due = db
         .prepare(
@@ -16,17 +19,15 @@ export function startSourceScheduler() {
         .all() as any[];
       for (const s of due) {
         try {
-          await importFromUrl(s.url);
-          db.prepare("UPDATE sources SET last_run_at = datetime('now'), last_status = 'ok (scheduled)' WHERE id = ?").run(s.id);
-        } catch (e: any) {
-          db.prepare("UPDATE sources SET last_run_at = datetime('now'), last_status = ? WHERE id = ?").run(
-            `error: ${String(e.message).slice(0, 200)}`,
-            s.id,
-          );
+          await syncSource(s.id, null);
+        } catch {
+          // syncSource already records error status on the source row
         }
       }
     } catch {
       // never crash the process
+    } finally {
+      running = false;
     }
   }, 60_000);
   timer.unref?.();

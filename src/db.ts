@@ -223,6 +223,31 @@ ALTER TABLE skill_versions ADD COLUMN author_user_id INTEGER REFERENCES users(id
 ALTER TABLE skill_versions ADD COLUMN reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
 ALTER TABLE chat_messages ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
 `,
+  6: `
+ALTER TABLE sources ADD COLUMN canonical_key TEXT;
+ALTER TABLE sources ADD COLUMN author TEXT;
+ALTER TABLE sources ADD COLUMN ref TEXT;
+ALTER TABLE sources ADD COLUMN subpath TEXT;
+ALTER TABLE sources ADD COLUMN name_prefix TEXT NOT NULL DEFAULT '';
+ALTER TABLE sources ADD COLUMN sync_mode TEXT NOT NULL DEFAULT 'all' CHECK (sync_mode IN ('all','selected'));
+ALTER TABLE sources ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sources ADD COLUMN last_commit TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_canonical_key ON sources(canonical_key) WHERE canonical_key IS NOT NULL;
+
+ALTER TABLE skills ADD COLUMN source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL;
+ALTER TABLE skills ADD COLUMN upstream_path TEXT;
+ALTER TABLE skills ADD COLUMN upstream_url TEXT;
+ALTER TABLE skills ADD COLUMN upstream_commit TEXT;
+ALTER TABLE skills ADD COLUMN upstream_content_hash TEXT;
+ALTER TABLE skills ADD COLUMN upstream_category TEXT;
+ALTER TABLE skills ADD COLUMN upstream_status TEXT NOT NULL DEFAULT 'ok' CHECK (upstream_status IN ('ok','removed'));
+CREATE INDEX IF NOT EXISTS idx_skills_source_id ON skills(source_id);
+`,
+  7: `
+ALTER TABLE skill_versions ADD COLUMN from_upstream INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE skill_versions ADD COLUMN content_hash TEXT;
+ALTER TABLE skills ADD COLUMN category_overridden INTEGER NOT NULL DEFAULT 0;
+`,
 };
 
 function loadMigrations(d: DatabaseSync) {

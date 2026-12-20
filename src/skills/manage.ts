@@ -47,6 +47,35 @@ export function undoDelete(
   return { restored, skipped };
 }
 
+export function normalizeTag(raw: string): string {
+  return String(raw)
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9:-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/:+/g, ":")
+    .replace(/^[-:]+|[-:]+$/g, "");
+}
+
+export function mergeSkillTags(skillId: number, rawTags: string[]): string[] {
+  const added: string[] = [];
+  for (const raw of rawTags) {
+    const t = normalizeTag(raw);
+    if (!t) continue;
+    let row = db.prepare("SELECT id FROM tags WHERE name = ?").get(t) as any;
+    let tagId: number;
+    if (row) {
+      tagId = Number(row.id);
+    } else {
+      const ins = db.prepare("INSERT INTO tags (name) VALUES (?)").run(t);
+      tagId = Number(ins.lastInsertRowid);
+    }
+    db.prepare("INSERT OR IGNORE INTO skill_tags (skill_id, tag_id) VALUES (?,?)").run(skillId, tagId);
+    if (!added.includes(t)) added.push(t);
+  }
+  return added;
+}
+
 export function updateSkillMeta(
   name: string,
   patch: { status?: "draft" | "published" | "deprecated"; tags?: string[]; category_id?: number | null },
@@ -55,17 +84,13 @@ export function updateSkillMeta(
 ): boolean {
   const s = db.prepare("SELECT id FROM skills WHERE name = ?").get(name) as any;
   if (!s) return false;
-  if (patch.category_id !== undefined) db.prepare("UPDATE skills SET category_id = ? WHERE id = ?").run(patch.category_id, s.id);
+  if (patch.category_id !== undefined) {
+    db.prepare("UPDATE skills SET category_id = ?, category_overridden = 1 WHERE id = ?").run(patch.category_id, s.id);
+  }
   if (patch.status) db.prepare("UPDATE skills SET status = ?, updated_at = datetime('now') WHERE id = ?").run(patch.status, s.id);
   if (patch.tags) {
     db.prepare("DELETE FROM skill_tags WHERE skill_id = ?").run(s.id);
-    for (const raw of patch.tags) {
-      const t = String(raw).toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
-      if (!t) continue;
-      let row = db.prepare("SELECT id FROM tags WHERE name = ?").get(t) as any;
-      if (!row) row = db.prepare("INSERT INTO tags (name) VALUES (?)").run(t);
-      db.prepare("INSERT OR IGNORE INTO skill_tags (skill_id, tag_id) VALUES (?,?)").run(s.id, Number(row.lastInsertRowid ?? row.id));
-    }
+    mergeSkillTags(s.id, patch.tags);
   }
   audit(actorKind, actorId, "skill.update", { name, ...patch });
   return true;

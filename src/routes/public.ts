@@ -13,6 +13,7 @@ import { db, usageRow } from "../db.ts";
 import { config } from "../config.ts";
 import { tarBuffer } from "../tar.ts";
 import { gzipSync } from "node:zlib";
+import { stringifySkillMarkdown } from "../skills/frontmatter.ts";
 
 export function registerPublicRoutes(app: FastifyInstance) {
   // auth: bearer, ?token=, or session cookie; visibility & pinning enforced via assignments
@@ -36,8 +37,9 @@ export function registerPublicRoutes(app: FastifyInstance) {
     return resolveVisibleSkills(tokenId).find((s) => s.name === skillName) ?? null;
   }
 
-  function markdown(name: string, description: string, body: string): string {
-    return `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n${body}`;
+  function markdown(name: string, description: string, body: string, frontmatter: Record<string, unknown> = {}): string {
+    const data: Record<string, unknown> = { ...frontmatter, name, description };
+    return stringifySkillMarkdown(body, data);
   }
 
   function filesFor(name: string, version?: string): { path: string; data: Buffer }[] | null {
@@ -46,7 +48,7 @@ export function registerPublicRoutes(app: FastifyInstance) {
     const files = [
       {
         path: `${r.resolved.name}/SKILL.md`,
-        data: Buffer.from(markdown(r.resolved.name, r.resolved.description, r.body), "utf8"),
+        data: Buffer.from(markdown(r.resolved.name, r.resolved.description, r.body, r.resolved.frontmatter), "utf8"),
       },
     ];
     for (const f of listVersionFiles(r.resolved.version_id)) {
@@ -71,7 +73,7 @@ export function registerPublicRoutes(app: FastifyInstance) {
     if (!r) return reply.code(404).send({ error: "not found" });
     if (tokId !== null) usageRow(tokId, "http.get_skill", name, r.resolved.semver);
     reply.header("content-type", "text/markdown; charset=utf-8");
-    return markdown(r.resolved.name, r.resolved.description, r.body);
+    return markdown(r.resolved.name, r.resolved.description, r.body, r.resolved.frontmatter);
   });
 
   app.get("/s/:name/:semver/SKILL.md", async (req, reply) => {
@@ -90,7 +92,7 @@ export function registerPublicRoutes(app: FastifyInstance) {
     if (!r) return reply.code(404).send({ error: "not found" });
     if (tokId !== null) usageRow(tokId, "http.get_skill", name, r.resolved.semver);
     reply.header("content-type", "text/markdown; charset=utf-8");
-    return markdown(name, r.resolved.description, r.body);
+    return markdown(name, r.resolved.description, r.body, r.resolved.frontmatter);
   });
 
   app.get("/s/:name.tgz", async (req, reply) => {

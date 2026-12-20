@@ -11,10 +11,10 @@ import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { safeMatter } from "./skills/frontmatter.ts";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as tar from "tar";
-import matter from "gray-matter";
 import * as semver from "semver";
 
 const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
@@ -301,9 +301,9 @@ async function cmdPush(p: paths, hubUrl: string, names: string[], lock: Lock, ma
       continue;
     }
     // parse SKILL.md
-    let doc: matter.GrayMatterFile<any>;
+    let doc: ReturnType<typeof safeMatter>;
     try {
-      doc = matter(readFileSync(join(dir, "SKILL.md"), "utf8"));
+      doc = safeMatter(readFileSync(join(dir, "SKILL.md"), "utf8"));
     } catch (e: any) {
       console.log(`${name}  ✗ SKILL.md unreadable: ${e.message}`);
       failures++;

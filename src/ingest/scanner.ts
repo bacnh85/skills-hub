@@ -1,6 +1,6 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import matter from "gray-matter";
+import { safeMatter } from "../skills/frontmatter.ts";
 
 export interface FoundFile {
   path: string;
@@ -10,6 +10,8 @@ export interface FoundFile {
 export interface FoundSkill {
   name: string;
   dir: string;
+  relPath: string;
+  categorySegments: string[];
   frontmatter: Record<string, unknown>;
   body: string;
   files: FoundFile[];
@@ -17,6 +19,42 @@ export interface FoundSkill {
   security_flags: string[];
   /** Informational notes (skipped binaries, size warnings) — do not block. */
   notes: string[];
+  /** Set if SKILL.md frontmatter could not be parsed; prevents aborting whole repo scan. */
+  parse_error?: string;
+}
+
+export function slugifySegment(s: string): string {
+  return String(s ?? "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function extractCategorySegments(relPath: string): string[] {
+  const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!cleaned || cleaned === ".") return [];
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length <= 1) return [];
+  // drop the skill folder itself
+  let parent = parts.slice(0, -1);
+  // strip leading generic wrapper dirs: .agents/skills, .claude/skills, src/skills, or skills
+  const lower = parent.map((p) => p.toLowerCase());
+  if (lower[0] === ".agents" && lower[1] === "skills") parent = parent.slice(2);
+  else if (lower[0] === ".claude" && lower[1] === "skills") parent = parent.slice(2);
+  else if (lower[0] === "src" && lower[1] === "skills") parent = parent.slice(2);
+  else if (lower[0] === "skills") parent = parent.slice(1);
+  return parent.map(slugifySegment).filter(Boolean);
+}
+
+export function deriveCategoryName(author: string | null | undefined, categorySegments: string[]): string | null {
+  const a = author ? slugifySegment(author) : "";
+  const segs = categorySegments.map(slugifySegment).filter(Boolean);
+  if (a && segs.length) return `${a}/${segs.join("/")}`;
+  if (a) return a;
+  if (segs.length) return segs.join("/");
+  return null;
 }
 
 // An injection is an instruction aimed at the *agent reading the skill*, not a
@@ -61,8 +99,26 @@ function walk(root: string, dir: string, out: FoundSkill[]) {
   // if this dir has SKILL.md, it's a skill folder — don't recurse deeper for another skill
   if (entries.some((e) => e.isFile() && e.name === "SKILL.md")) {
     const skillMdPath = join(dir, "SKILL.md");
+    const relPath = relative(root, dir).split(sep).join("/") || ".";
     const raw = readFileSync(skillMdPath, "utf8");
-    const parsed = matter(raw);
+    let parsed: ReturnType<typeof safeMatter>;
+    try {
+      parsed = safeMatter(raw);
+    } catch (e: any) {
+      out.push({
+        name: dir.split("/").pop() ?? "unnamed",
+        dir,
+        relPath,
+        categorySegments: extractCategorySegments(relPath),
+        frontmatter: {},
+        body: "",
+        files: [],
+        security_flags: [],
+        notes: [],
+        parse_error: String(e?.message ?? e),
+      });
+      return;
+    }
     const name = String(parsed.data.name ?? dir.split("/").pop() ?? "unnamed");
     const files: FoundFile[] = [];
     const flags = new Set<string>();
@@ -74,6 +130,8 @@ function walk(root: string, dir: string, out: FoundSkill[]) {
     out.push({
       name,
       dir,
+      relPath,
+      categorySegments: extractCategorySegments(relPath),
       frontmatter: parsed.data,
       body: parsed.content,
       files,
@@ -83,7 +141,8 @@ function walk(root: string, dir: string, out: FoundSkill[]) {
     return;
   }
   for (const e of entries) {
-    if (e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules") {
+    const allowDot = e.name === ".agents" || e.name === ".claude";
+    if (e.isDirectory() && (!e.name.startsWith(".") || allowDot) && e.name !== "node_modules") {
       walk(root, join(dir, e.name), out);
     }
   }

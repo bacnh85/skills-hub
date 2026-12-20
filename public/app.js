@@ -66,7 +66,8 @@ async function api(path, opts = {}) {
 
 let toastTimer = null;
 function toast(msg, opts = {}) {
-  const { isErr = false, action, onAction } = opts;
+  const normalized = typeof opts === "boolean" ? { isErr: opts } : (opts || {});
+  const { isErr = false, action, onAction } = normalized;
   document.querySelectorAll(".toast").forEach((t) => t.remove());
   const t = el("div", { class: `toast${isErr ? " err" : ""}` }, msg,
     action ? el("button", { class: "toast-action", onclick: () => { t.remove(); onAction(); } }, action) : null);
@@ -667,34 +668,52 @@ async function viewSkills(app) {
   if (state.skill) return viewSkillDetail(app, state.skill);
   app.replaceChildren(el("div", { class: "empty" }, "Reading the catalog…"));
   try {
-    const [skills, cats, tags] = await Promise.all([api("/api/skills"), api("/api/categories"), api("/api/tags")]);
+    const [skills, cats, tags, sources] = await Promise.all([
+      api("/api/skills"),
+      api("/api/categories"),
+      api("/api/tags"),
+      isEditorOrAdmin() ? api("/api/sources").catch(() => []) : Promise.resolve([]),
+    ]);
     const search = el("input", { type: "text", placeholder: "Filter skills…" });
     const statusFilter = el("select", {}, el("option", { value: "" }, "all statuses"), ...["published", "draft", "deprecated"].map((s) => el("option", { value: s }, s)));
 
-    // Hermes-style left menu: categories + tags, each with a live count.
-    // Filters compose: one category (or all), any number of tags, text, status.
+    // Hermes-style left menu: categories + sources + tags, each with a live count.
+    // Filters compose: one category (or all), one source (or all), any number of tags, text, status.
     let activeCat = "";
+    let activeSource = "";
     const activeTags = new Set();
-    // deep-link handoff from the taxonomy view (click a count there, land filtered here)
+    // deep-link handoff from taxonomy / sources / skill detail views
     const handoffCat = sessionStorage.getItem("skills_filter_cat");
     const handoffTag = sessionStorage.getItem("skills_filter_tag");
+    const handoffSource = sessionStorage.getItem("skills_filter_source");
     if (handoffCat) { activeCat = handoffCat; sessionStorage.removeItem("skills_filter_cat"); }
     if (handoffTag) { activeTags.add(handoffTag); sessionStorage.removeItem("skills_filter_tag"); }
+    if (handoffSource) { activeSource = handoffSource; sessionStorage.removeItem("skills_filter_source"); }
     const matchesBase = (s) => {
       const q = search.value.toLowerCase();
-      return (!q || s.name.toLowerCase().includes(q) || (s.tags || []).some((t) => t.includes(q))) &&
+      return (!q || s.name.toLowerCase().includes(q) || (s.tags || []).some((t) => t.includes(q)) || (s.source_author || "").toLowerCase().includes(q)) &&
         (!statusFilter.value || s.status === statusFilter.value);
     };
     const catCount = (id) => skills.filter((s) => String(s.category_id) === String(id) && matchesBase(s)).length;
-    const menu = el("nav", { class: "side-menu", "aria-label": "Browse by category or tag" });
+    const sourceCount = (id) => skills.filter((s) => String(s.source_id) === String(id) && matchesBase(s)).length;
+    const menu = el("nav", { class: "side-menu", "aria-label": "Browse by category, source, or tag" });
     const drawMenu = () => {
       const catBtn = (label, value, count) =>
         el("button", { class: `side-link${activeCat === value ? " on" : ""}`, "aria-pressed": activeCat === value ? "true" : "false", onclick: () => { activeCat = activeCat === value ? "" : value; drawMenu(); draw(); } },
           el("span", {}, label), el("span", { class: "side-count num" }, String(count)));
+      const srcBtn = (s) => {
+        const label = s.author ? `${s.author}` : (s.url.length > 18 ? s.url.slice(0, 18) + "…" : s.url);
+        return el("button", { class: `side-link${activeSource === String(s.id) ? " on" : ""}`, title: s.url, "aria-pressed": activeSource === String(s.id) ? "true" : "false", onclick: () => { activeSource = activeSource === String(s.id) ? "" : String(s.id); drawMenu(); draw(); } },
+          el("span", {}, label), el("span", { class: "side-count num" }, String(sourceCount(s.id))));
+      };
+      const sourceNodes = sources.length > 0
+        ? [el("div", { class: "side-head" }, "Sources"), ...sources.map(srcBtn)]
+        : [];
       menu.replaceChildren(
         el("div", { class: "side-head" }, "Categories"),
         catBtn("All skills", "", skills.filter(matchesBase).length),
         ...cats.map((c) => catBtn(c.name, String(c.id), catCount(c.id))),
+        ...sourceNodes,
         el("div", { class: "side-head" }, "Tags"),
         ...tags.filter((t) => t.skill_count > 0).map((t) =>
           el("button", { class: `side-link${activeTags.has(t.name) ? " on" : ""}`, "aria-pressed": activeTags.has(t.name) ? "true" : "false", onclick: () => { activeTags.has(t.name) ? activeTags.delete(t.name) : activeTags.add(t.name); drawMenu(); draw(); } },
@@ -738,6 +757,7 @@ async function viewSkills(app) {
       const rows = skills.filter((s) =>
         matchesBase(s) &&
         (!activeCat || String(s.category_id) === activeCat) &&
+        (!activeSource || String(s.source_id) === activeSource) &&
         (activeTags.size === 0 || [...activeTags].every((t) => (s.tags || []).includes(t))));
       if (rows.length === 0) {
         tableBody.replaceChildren(
@@ -782,7 +802,10 @@ async function viewSkills(app) {
           } }, "✕");
           out.push(el("tr", { class: "row", tabindex: "0", onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
             canEdit ? el("td", { class: "cell-check" }, box) : null,
-            el("td", { class: "name-cell" }, el("span", { class: "name" }, s.name),
+            el("td", { class: "name-cell" },
+              el("span", { class: "name" }, s.name,
+                s.upstream_status === "removed" ? el("span", { class: "pill flag", style: "margin-left:8px", title: "Removed from upstream source" }, "removed upstream") : null,
+                s.local_modified ? el("span", { class: "pill pending", style: "margin-left:8px", title: "Locally edited since last upstream sync" }, "local edits") : null),
               s.description ? el("span", { class: "row-desc" }, s.description) : null),
             el("td", { class: "tags-cell" }, tagChips(s.tags || [])),
             el("td", { class: "num col-fit" }, s.current_semver || "—"),
@@ -893,10 +916,31 @@ async function viewSkillDetail(app, name) {
       el("div", { class: "page-head" },
         el("h1", { class: "mono", style: "font-size:1.5625rem" }, s.name),
         pill(s.status),
+        s.upstream_status === "removed" ? el("span", { class: "pill flag" }, "removed upstream") : null,
+        s.local_modified ? el("span", { class: "pill pending" }, "local edits") : null,
         el("div", { class: "actions" },
+          isEditorOrAdmin() && s.source_id && (isAdmin() || s.source_record?.kind !== "local") ? el("button", { class: "btn", onclick: async () => {
+            try {
+              const r = await api(`/api/skills/${encodeURIComponent(name)}/sync`, { method: "POST", body: "{}" });
+              const it = r.item || {};
+              const msg = it.action === "skipped"
+                ? `${name} is already up to date`
+                : it.pending
+                  ? `${name} ${it.semver || ""} queued for review`
+                  : `${name}: ${it.action}${it.semver ? " " + it.semver : ""}`;
+              toast(msg, it.action === "error" || it.action === "conflict");
+              render();
+            } catch (e) { toast(e.message, true); }
+          } }, "Sync from upstream") : null,
           isEditorOrAdmin() ? el("button", { class: "btn primary", onclick: () => { state.editor = { skill: name }; render(); } }, "Edit") : null,
           el("button", { class: "btn", onclick: () => go("skills") }, "Back to skills"))),
     ];
+    if (s.upstream_status === "removed") {
+      nodes.push(el("div", { class: "error-banner" }, "Removed upstream: this skill was no longer found in its tracked source. It has been kept locally for review."));
+    }
+    if (s.local_modified) {
+      nodes.push(el("div", { class: "notice" }, "Locally modified since the last upstream sync. Future upstream updates will land in Pending for review instead of overwriting your edits."));
+    }
     const draft = s.current ? loadDraft(name, s.current_version_id) : null;
     if (draft) {
       const when = draft.savedAt ? new Date(draft.savedAt).toLocaleString() : "earlier";
@@ -912,16 +956,44 @@ async function viewSkillDetail(app, name) {
     if (s.security_flags?.length) {
       nodes.push(el("div", { class: "error-banner" }, "Security review required: " + s.security_flags.join(" · ")));
     }
+    const safeHttpUrl = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
+    const kvRows = [
+      el("dt", {}, "Source"),
+      el("dd", {}, s.source_record
+        ? el("span", {},
+            isEditorOrAdmin()
+              ? el("button", { class: "btn small", onclick: () => { go("sources"); } }, s.source_record.author || s.source_record.url)
+              : (s.source_record.author || s.source_record.url),
+            " ",
+            el("span", { class: "muted" }, `(${s.source})`))
+        : s.source),
+    ];
+    if (s.source_record?.author) {
+      kvRows.push(el("dt", {}, "Author"), el("dd", { class: "mono" }, s.source_record.author));
+    }
+    if (s.upstream_url || s.upstream_path) {
+      kvRows.push(
+        el("dt", {}, "Upstream"),
+        el("dd", { class: "mono", style: "word-break:break-all" },
+          safeHttpUrl(s.upstream_url)
+            ? el("a", { href: s.upstream_url, target: "_blank", rel: "noopener noreferrer" }, s.upstream_path || s.upstream_url)
+            : (s.upstream_path || s.upstream_url)),
+      );
+    }
+    if (s.upstream_commit) {
+      kvRows.push(el("dt", {}, "Synced commit"), el("dd", { class: "mono" }, String(s.upstream_commit).slice(0, 12)));
+    }
+    kvRows.push(
+      el("dt", {}, "Current version"), el("dd", {}, s.current_semver || "—"),
+      el("dt", {}, "Created"), el("dd", {}, s.created_at),
+      el("dt", {}, "Updated"), el("dd", {}, s.updated_at),
+    );
     app.replaceChildren(
       ...nodes,
       el("div", { class: "split" },
         el("div", { class: "panel" },
           el("h2", {}, "Record"),
-          el("dl", { class: "kv" },
-            el("dt", {}, "Source"), el("dd", {}, s.source),
-            el("dt", {}, "Current version"), el("dd", {}, s.current_semver || "—"),
-            el("dt", {}, "Created"), el("dd", {}, s.created_at),
-            el("dt", {}, "Updated"), el("dd", {}, s.updated_at)),
+          el("dl", { class: "kv" }, ...kvRows),
           el("div", { class: "form-row", style: "margin-top:24px" }, el("div", {}, el("label", {}, "Category"), catSel)),
           el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Tags"), el("div", { class: "tagline" }, tagsIn, isEditorOrAdmin() ? el("button", { class: "btn small", onclick: saveTags }, "Save") : null))),
           el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Status"), statusSel)),
@@ -1263,94 +1335,355 @@ async function viewTokenDetail(app, tokenId) {
 }
 
 // ---------- sources ----------
+function previewStatusPill(r) {
+  if (r.security_flags?.length) {
+    return el("span", { class: "pill flag", title: r.security_flags.join("\n") }, `${r.security_flags.length} flag${r.security_flags.length === 1 ? "" : "s"}`);
+  }
+  if (r.status === "conflict") return el("span", { class: "pill flag", title: r.conflict_reason || "Name collision" }, "conflict");
+  if (r.status === "adoptable") return el("span", { class: "pill pending", title: "Existing unlinked import — enable 'Adopt unlinked' to link" }, "adopt");
+  if (r.status === "update") return el("span", { class: "pill pending", title: r.local_modified ? "Updated upstream (skill has local edits; will land pending)" : "Updated upstream" }, r.local_modified ? "update (local edits)" : "update");
+  if (r.status === "unchanged") return el("span", { class: "pill draft" }, "unchanged");
+  return el("span", { class: "pill published" }, "new");
+}
+
+function sourceSettingsDialog(s, onSaved) {
+  const author = el("input", { type: "text", value: s.author || "", placeholder: "auto from repo owner" });
+  const prefix = el("input", { type: "text", value: s.name_prefix || "", placeholder: "optional, e.g. mattpocock-" });
+  const syncMode = el("select", {},
+    el("option", { value: "all", selected: s.sync_mode === "all" }, "All skills in repo"),
+    el("option", { value: "selected", selected: s.sync_mode === "selected" }, "Selected/tracked skills only"));
+  const reqApproval = el("input", { type: "checkbox", checked: Boolean(s.require_approval) ? true : null });
+  const hours = el("input", { type: "number", value: s.auto_refresh_hours ?? "", placeholder: "manual", min: "1" });
+  const close = () => backdrop.remove();
+  const save = async () => {
+    try {
+      await api(`/api/sources/${s.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          author: author.value.trim() || null,
+          name_prefix: prefix.value.trim(),
+          sync_mode: syncMode.value,
+          require_approval: reqApproval.checked,
+          auto_refresh_hours: hours.value ? Number(hours.value) : null,
+        }),
+      });
+      close();
+      toast("Source settings updated");
+      onSaved();
+    } catch (e) { toast(e.message, true); }
+  };
+  const backdrop = el("div", { class: "backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
+    el("div", { class: "modal" },
+      el("h2", { style: "margin-bottom:8px" }, "Source settings"),
+      el("p", { class: "muted mono", style: "font-size:0.8125rem;margin:0 0 16px;word-break:break-all" }, s.url),
+      el("div", { class: "form-row" },
+        el("div", {}, el("label", {}, "Author"), author),
+        el("div", {}, el("label", {}, "Name prefix"), prefix)),
+      el("div", { class: "form-row" },
+        el("div", {}, el("label", {}, "Sync mode"), syncMode),
+        el("div", { style: "flex:0 0 150px" }, el("label", {}, "Auto-refresh (hours)"), hours)),
+      el("div", { class: "checkline", style: "margin-bottom:16px" },
+        el("label", { style: "display:inline-flex;align-items:center;gap:6px;margin:0" }, reqApproval, "Require approval for all upstream updates")),
+      el("div", { class: "checkline", style: "justify-content:flex-end;gap:8px" },
+        el("button", { class: "btn", onclick: close }, "Cancel"),
+        el("button", { class: "btn primary", onclick: save }, "Save")),
+    ));
+  document.body.append(backdrop);
+}
+
 async function viewSources(app) {
   app.replaceChildren(el("div", { class: "empty" }, "Reading sources…"));
   try {
-    const [sources] = await Promise.all([api("/api/sources")]);
-    const url = el("input", { type: "text", placeholder: "vercel-labs/agent-skills  ·  https://github.com/o/r/tree/main/skills/x  ·  /local/path" });
-    const hours = el("input", { type: "number", placeholder: "24", min: "1" });
+    const sources = await api("/api/sources");
+    const url = el("input", { type: "text", placeholder: "mattpocock/skills  ·  https://github.com/o/r/tree/main  ·  /local/path" });
+    const authorIn = el("input", { type: "text", placeholder: "auto (owner)" });
+    const prefixIn = el("input", { type: "text", placeholder: "optional, e.g. mattpocock-" });
+    const syncModeSel = el("select", {},
+      el("option", { value: "" }, "Auto (all / selected)"),
+      el("option", { value: "all" }, "All skills in repo"),
+      el("option", { value: "selected" }, "Selected skills only"));
+    const reqApprovalIn = el("input", { type: "checkbox" });
+    const adoptIn = el("input", { type: "checkbox" });
+    const hours = el("input", { type: "number", placeholder: "manual", min: "1" });
     const report = el("div");
+    const checkPanel = el("div");
+    const sourcesBox = el("div");
+    const pageCount = el("span", { class: "count" }, `${sources.length} tracked · pull and sync upstream skills`);
+
+    const importOpts = (extra = {}) => ({
+      ...(authorIn.value.trim() ? { author: authorIn.value.trim() } : {}),
+      ...(prefixIn.value.trim() ? { name_prefix: prefixIn.value.trim() } : {}),
+      ...(syncModeSel.value ? { sync_mode: syncModeSel.value } : {}),
+      ...(reqApprovalIn.checked ? { require_approval: true } : {}),
+      ...(adoptIn.checked || extra.adopt_unlinked ? { adopt_unlinked: true } : {}),
+      ...(isAdmin() && hours.value ? { auto_refresh_hours: Number(hours.value) } : {}),
+    });
+
+    const formatReport = (r) => {
+      const items = r.items || [];
+      const parts = items.map((i) => `${i.skill}: ${i.action}${i.semver ? " " + i.semver : ""}${i.category ? " [" + i.category + "]" : ""}${i.pending ? " (needs approval)" : ""}${i.error ? ` (${i.error})` : ""}`);
+      if (r.removed?.length) parts.push(`removed upstream: ${r.removed.map((x) => x.name).join(", ")}`);
+      return el("div", { class: "notice" }, parts.join(" · ") || "No changes");
+    };
 
     const preview = async () => {
       report.replaceChildren(el("div", { class: "empty" }, "Fetching and scanning…"));
       try {
-        const rows = await api("/api/import/preview", { method: "POST", body: JSON.stringify({ url: url.value.trim() }) });
-        const sel = new Set(rows.map((r) => r.name));
-        const selAll = el("input", { type: "checkbox", "aria-label": "Select all skills", checked: true });
+        const rows = await api("/api/import/preview", {
+          method: "POST",
+          body: JSON.stringify({
+            url: url.value.trim(),
+            ...(authorIn.value.trim() ? { author: authorIn.value.trim() } : {}),
+            ...(prefixIn.value.trim() ? { name_prefix: prefixIn.value.trim() } : {}),
+            adopt_unlinked: adoptIn.checked,
+          }),
+        });
+        const selectable = (r) => r.status !== "conflict";
+        const sel = new Set(rows.filter((r) => selectable(r) && r.status !== "unchanged" && (r.status !== "adoptable" || adoptIn.checked)).map((r) => r.name));
+        if (sel.size === 0) rows.filter((r) => selectable(r) && (r.status !== "adoptable" || adoptIn.checked)).forEach((r) => sel.add(r.name));
+        const selAll = el("input", { type: "checkbox", "aria-label": "Select all skills" });
         const importBtn = el("button", { class: "btn primary", style: "margin-top:16px" });
+        const syncSelAll = () => {
+          const eligible = rows.filter(selectable);
+          selAll.checked = eligible.length > 0 && eligible.every((r) => sel.has(r.name));
+        };
         const syncBtn = () => {
           const n = sel.size;
           importBtn.disabled = n === 0;
           importBtn.textContent = n === rows.length ? `Import all ${rows.length} skills` : `Import ${n} of ${rows.length} skills`;
+          syncSelAll();
         };
         selAll.addEventListener("change", () => {
-          if (selAll.checked) rows.forEach((r) => sel.add(r.name));
+          if (selAll.checked) rows.filter(selectable).forEach((r) => sel.add(r.name));
           else sel.clear();
-          report.querySelectorAll('input[type="checkbox"][aria-label^="Select "]').forEach((b) => { b.checked = selAll.checked; });
+          report.querySelectorAll('input[type="checkbox"][data-skill]').forEach((b) => {
+            if (!b.disabled) b.checked = selAll.checked;
+          });
           syncBtn();
         });
         report.replaceChildren(
-          el("h3", {}, `Preview — ${rows.length} skills found, nothing stored`),
+          el("h3", { style: "margin-top:16px" }, `Preview — ${rows.length} skill${rows.length === 1 ? "" : "s"} found, nothing stored`),
           tableWrap(el("table", { class: "ledger" },
-            el("thead", {}, el("tr", {}, el("th", { class: "cell-check" }, selAll), el("th", {}, "Skill"), el("th", {}, "Version"), el("th", {}, "Files"), el("th", { class: "right" }, "Security"))),
+            el("thead", {}, el("tr", {},
+              el("th", { class: "cell-check" }, selAll),
+              el("th", {}, "Skill"),
+              el("th", {}, "Category"),
+              el("th", {}, "Tags"),
+              el("th", { class: "col-fit" }, "Version"),
+              el("th", { class: "right col-fit" }, "Status"))),
             el("tbody", {}, ...rows.map((r) => {
-              const box = el("input", { type: "checkbox", "aria-label": `Select ${r.name}`, checked: true });
-              box.addEventListener("change", () => { box.checked ? sel.add(r.name) : sel.delete(r.name); selAll.checked = sel.size === rows.length; syncBtn(); });
+              const disabled = r.status === "conflict";
+              const box = el("input", {
+                type: "checkbox",
+                "aria-label": `Select ${r.name}`,
+                "data-skill": r.name,
+                checked: sel.has(r.name) ? true : null,
+                disabled: disabled ? true : null,
+              });
+              box.addEventListener("change", () => {
+                box.checked ? sel.add(r.name) : sel.delete(r.name);
+                syncBtn();
+              });
+              const displayName = r.target_name && r.target_name !== r.name ? `${r.target_name} (${r.name})` : r.name;
               return el("tr", {},
-              el("td", { class: "cell-check" }, box),
-              el("td", { class: "name" }, r.name),
-              el("td", { class: "num" }, r.version || "auto"),
-              el("td", { class: "num" }, `${r.files.length} files`),
-              el("td", { class: "right" }, r.security_flags.length ? el("span", { class: "pill flag", title: r.security_flags.join("\n") }, `${r.security_flags.length} flags`) : el("span", { class: "pill published" }, "clean")));
+                el("td", { class: "cell-check" }, box),
+                el("td", { class: "name-cell" },
+                  el("span", { class: "name" }, displayName),
+                  r.upstream_path && r.upstream_path !== "." ? el("span", { class: "row-desc mono" }, r.upstream_path) : null,
+                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)" }, r.conflict_reason) : null),
+                el("td", { class: "mono" }, r.category || "—"),
+                el("td", { class: "tags-cell" }, tagChips(r.tags || [])),
+                el("td", { class: "num col-fit" }, r.version || "auto"),
+                el("td", { class: "right col-fit" }, previewStatusPill(r)));
             })),
           )),
           importBtn);
-        importBtn.addEventListener("click", () => run([...sel]));
+        importBtn.addEventListener("click", () => {
+          const picked = [...sel];
+          const hasAdopt = rows.some((r) => sel.has(r.name) && r.status === "adoptable");
+          run(picked, { adopt_unlinked: hasAdopt });
+        });
         syncBtn();
       } catch (e) { report.replaceChildren(el("div", { class: "error-banner" }, e.message)); }
     };
-    const run = async (names = null) => {
+
+    const run = async (names = null, extra = {}) => {
       try {
         const skills = Array.isArray(names) ? names : null;
-        const r = await api("/api/import/run", { method: "POST", body: JSON.stringify({ url: url.value.trim(), ...(skills ? { skills } : {}) }) });
-        report.replaceChildren(el("div", { class: "notice" }, r.items.map((i) => `${i.skill}: ${i.action}${i.semver ? " " + i.semver : ""}${i.pending ? " (needs approval)" : ""}${i.error ? ` (${i.error})` : ""}`).join(" · ")));
+        const r = await api("/api/import/run", {
+          method: "POST",
+          body: JSON.stringify({
+            url: url.value.trim(),
+            ...importOpts(extra),
+            ...(skills ? { skills } : {}),
+          }),
+        });
+        report.replaceChildren(formatReport(r));
         const fresh = await api("/api/sources");
-        body.replaceChildren(...sourceRows(fresh));
+        renderSourcesBox(fresh);
       } catch (e) { toast(e.message, true); }
     };
+
     const addSource = async () => {
       try {
-        await api("/api/sources", { method: "POST", body: JSON.stringify({ url: url.value.trim(), auto_refresh_hours: hours.value ? Number(hours.value) : null }) });
+        await api("/api/sources", {
+          method: "POST",
+          body: JSON.stringify({
+            url: url.value.trim(),
+            ...importOpts(),
+          }),
+        });
         toast("Source added"); render();
       } catch (e) { toast(e.message, true); }
     };
-    const sourceRows = (list) => list.map((s, i) => el("tr", {},
-      el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
-      el("td", { class: "name", title: s.url }, s.url.length > 52 ? s.url.slice(0, 52) + "…" : s.url),
-      el("td", { class: "num" }, s.kind),
-      el("td", { class: "num" }, s.auto_refresh_hours ? `${s.auto_refresh_hours}h` : "manual"),
-      el("td", { class: "num" }, s.last_status || "never run"),
-      el("td", { class: "right" }, el("div", { class: "row-actions" },
-        el("button", { class: "btn small", onclick: async () => { try { await api(`/api/sources/${s.id}/run`, { method: "POST", body: "{}" }); toast("Imported"); render(); } catch (e) { toast(e.message, true); } } }, "Run now"),
-        el("button", { class: "btn small danger", onclick: async () => { await api(`/api/sources/${s.id}`, { method: "DELETE" }); toast("Removed"); render(); } }, "Remove")))));
-    const body = el("tbody", {}, ...sourceRows(sources));
+
+    const checkUpdates = async (s) => {
+      checkPanel.replaceChildren(el("div", { class: "panel" }, el("div", { class: "empty" }, `Checking ${s.author || s.url} for updates…`)));
+      try {
+        const res = await api(`/api/sources/${s.id}/check`, { method: "POST", body: "{}" });
+        const sum = res.summary || {};
+        const actionable = res.items.filter((i) => i.status === "new" || i.status === "update" || i.status === "adoptable");
+        const sel = new Set(actionable.filter((i) => i.status === "update" || (s.sync_mode === "all" && i.status === "new")).map((i) => i.name));
+        const applyBtn = el("button", { class: "btn primary", style: "margin-top:16px" });
+        const syncApplyBtn = () => {
+          applyBtn.disabled = sel.size === 0;
+          applyBtn.textContent = sel.size === 0 ? "Select items to apply" : `Apply ${sel.size} selected update${sel.size === 1 ? "" : "s"}`;
+        };
+        applyBtn.addEventListener("click", async () => {
+          try {
+            const hasAdopt = res.items.some((i) => sel.has(i.name) && i.status === "adoptable");
+            const r = await api(`/api/sources/${s.id}/run`, {
+              method: "POST",
+              body: JSON.stringify({ skills: [...sel], ...(hasAdopt ? { adopt_unlinked: true } : {}) }),
+            });
+            checkPanel.replaceChildren(el("div", { class: "panel" }, el("h2", {}, `Applied updates for ${s.author || s.url}`), formatReport(r)));
+            const fresh = await api("/api/sources");
+            renderSourcesBox(fresh);
+          } catch (e) { toast(e.message, true); }
+        });
+        syncApplyBtn();
+
+        const parts = [
+          el("div", { class: "page-head", style: "margin-bottom:12px" },
+            el("h2", { style: "margin:0" }, `Update check — ${s.author || s.url}`),
+            res.commit ? el("span", { class: "count mono" }, `commit ${String(res.commit).slice(0, 8)}`) : null,
+            el("div", { class: "actions" }, el("button", { class: "btn small", onclick: () => checkPanel.replaceChildren() }, "Close"))),
+          el("p", { class: "muted", style: "margin:0 0 16px" },
+            `${sum.new || 0} new · ${sum.update || 0} updated · ${sum.unchanged || 0} unchanged · ${sum.adoptable || 0} adoptable · ${sum.conflict || 0} conflict · ${sum.removed || 0} removed`),
+        ];
+        if (res.items.length) {
+          parts.push(tableWrap(el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {},
+              el("th", { class: "cell-check" }),
+              el("th", {}, "Skill"),
+              el("th", {}, "Category"),
+              el("th", { class: "col-fit" }, "Current"),
+              el("th", { class: "right col-fit" }, "Status"))),
+            el("tbody", {}, ...res.items.map((r) => {
+              const disabled = r.status === "conflict" || r.status === "unchanged";
+              const box = el("input", { type: "checkbox", checked: sel.has(r.name) ? true : null, disabled: disabled ? true : null });
+              box.addEventListener("change", () => { box.checked ? sel.add(r.name) : sel.delete(r.name); syncApplyBtn(); });
+              return el("tr", {},
+                el("td", { class: "cell-check" }, box),
+                el("td", { class: "name-cell" },
+                  el("span", { class: "name" }, r.target_name || r.name),
+                  r.upstream_path ? el("span", { class: "row-desc mono" }, r.upstream_path) : null,
+                  r.conflict_reason ? el("span", { class: "row-desc", style: "color:var(--rust)" }, r.conflict_reason) : null),
+                el("td", { class: "mono" }, r.category || "—"),
+                el("td", { class: "num col-fit" }, r.existing_semver || "—"),
+                el("td", { class: "right col-fit" }, previewStatusPill(r)));
+            })))));
+          parts.push(applyBtn);
+        }
+        if (res.removed?.length) {
+          parts.push(el("h3", { style: "margin-top:24px" }, "Removed from upstream (kept locally)"));
+          parts.push(tableWrap(el("table", { class: "ledger" },
+            el("thead", {}, el("tr", {}, el("th", {}, "Skill"), el("th", {}, "Last path"), el("th", { class: "right col-fit" }, "Version"))),
+            el("tbody", {}, ...res.removed.map((rm) =>
+              el("tr", { class: "row", onclick: () => { state.page = "skills"; state.skill = rm.name; location.hash = "skills"; render(); } },
+                el("td", { class: "name" }, rm.name),
+                el("td", { class: "mono" }, rm.upstream_path || "—"),
+                el("td", { class: "num right col-fit" }, rm.current_semver || "—")))))));
+        }
+        checkPanel.replaceChildren(el("div", { class: "panel" }, ...parts));
+      } catch (e) {
+        checkPanel.replaceChildren(el("div", { class: "panel" }, el("div", { class: "error-banner" }, e.message)));
+      }
+    };
+
+    const sourceRows = (list) => list.map((s, i) => {
+      const canSync = isAdmin() || s.kind !== "local";
+      return el("tr", {},
+        el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
+        el("td", { class: "name-cell", title: s.url },
+          el("span", { class: "name" }, s.url.length > 48 ? s.url.slice(0, 48) + "…" : s.url),
+          el("span", { class: "row-desc mono" }, [
+            s.author ? `author:${s.author}` : null,
+            s.ref ? `ref:${s.ref}` : null,
+            s.name_prefix ? `prefix:${s.name_prefix}` : null,
+            s.last_commit ? String(s.last_commit).slice(0, 8) : null,
+          ].filter(Boolean).join(" · ") || s.kind)),
+        el("td", { class: "num col-fit" },
+          el("button", { class: "btn small", onclick: () => { sessionStorage.setItem("skills_filter_source", String(s.id)); go("skills"); } }, `${s.skill_count ?? 0}`),
+          s.removed_count > 0 ? el("span", { class: "pill flag", style: "margin-left:4px" }, `${s.removed_count} removed`) : null),
+        el("td", { class: "num col-fit" }, `${s.sync_mode || "all"}${s.require_approval ? " · review" : ""}${s.auto_refresh_hours ? ` · ${s.auto_refresh_hours}h` : ""}`),
+        el("td", { class: "num col-fit" }, s.last_status || "never run"),
+        el("td", { class: "right" }, el("div", { class: "row-actions" },
+          canSync ? el("button", { class: "btn small", onclick: () => checkUpdates(s) }, "Check updates") : null,
+          canSync ? el("button", { class: "btn small", onclick: async () => {
+            try {
+              const r = await api(`/api/sources/${s.id}/run`, { method: "POST", body: "{}" });
+              report.replaceChildren(formatReport(r));
+              toast("Synced");
+              const fresh = await api("/api/sources");
+              renderSourcesBox(fresh);
+            } catch (e) { toast(e.message, true); }
+          } }, "Sync now") : null,
+          isAdmin() ? el("button", { class: "btn small", onclick: () => sourceSettingsDialog(s, async () => renderSourcesBox(await api("/api/sources"))) }, "Settings") : null,
+          isAdmin() ? el("button", { class: "btn small danger", onclick: async () => {
+            if (!(await confirmDialog("Remove this source?", "Skills imported from this source will be kept and detached (not deleted).", "Remove source"))) return;
+            await api(`/api/sources/${s.id}`, { method: "DELETE", body: "{}" });
+            toast("Source removed; skills kept");
+            renderSourcesBox(await api("/api/sources"));
+          } }, "Remove") : null)));
+    });
+
+    const renderSourcesBox = (list) => {
+      pageCount.textContent = `${list.length} tracked · pull and sync upstream skills`;
+      if (list.length === 0) {
+        sourcesBox.replaceChildren(el("div", { class: "empty" }, el("strong", {}, "No tracked sources"), "Import a repo above and it will be tracked here for future upgrades."));
+        return;
+      }
+      sourcesBox.replaceChildren(
+        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
+          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Source"), el("th", { class: "col-fit" }, "Skills"), el("th", { class: "col-fit" }, "Policy"), el("th", { class: "col-fit" }, "Last run"), el("th", { class: "right" }, "Actions"))),
+          el("tbody", {}, ...sourceRows(list)))),
+      );
+    };
+    renderSourcesBox(sources);
 
     app.replaceChildren(
-      el("div", { class: "page-head" }, el("h1", {}, "Sources"), el("span", { class: "count" }, "pull skills from git, URLs or disk")),
+      el("div", { class: "page-head" }, el("h1", {}, "Sources"), pageCount),
       el("div", { class: "panel" },
         el("h2", {}, "Import from a source"),
-        el("div", { class: "form-row" }, el("div", {}, el("label", {}, "Source (owner/repo, GitHub/GitLab URL, .tgz URL, or local path)"), url), el("div", { style: "flex:0 0 130px" }, el("label", {}, "Auto-refresh (hours)"), hours)),
-        el("div", { class: "checkline", style: "gap:8px" },
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Source (owner/repo, GitHub/GitLab URL, .tgz URL, or local path)"), url),
+          isAdmin() ? el("div", { style: "flex:0 0 130px" }, el("label", {}, "Auto-refresh (h)"), hours) : null),
+        el("div", { class: "form-row" },
+          el("div", {}, el("label", {}, "Author (optional override)"), authorIn),
+          el("div", {}, el("label", {}, "Name prefix (optional)"), prefixIn),
+          el("div", {}, el("label", {}, "Sync mode"), syncModeSel)),
+        el("div", { class: "checkline", style: "gap:16px;flex-wrap:wrap;margin-bottom:12px" },
+          el("label", { style: "display:inline-flex;align-items:center;gap:6px;margin:0" }, reqApprovalIn, "Require approval for updates"),
+          el("label", { style: "display:inline-flex;align-items:center;gap:6px;margin:0" }, adoptIn, "Adopt & link existing unlinked imports")),
+        el("div", { class: "checkline", style: "gap:8px;flex-wrap:wrap" },
           el("button", { class: "btn", onclick: preview }, "Preview only"),
-          el("button", { class: "btn primary", onclick: run }, "Import now"),
-          el("button", { class: "btn", onclick: addSource }, "Save as recurring source")),
+          el("button", { class: "btn primary", onclick: () => run(null) }, "Import now"),
+          isAdmin() ? el("button", { class: "btn", onclick: addSource }, "Save as recurring source") : null),
         renderSecurityNote(),
         report),
-      el("div", { class: "panel" }, el("h2", {}, "Recurring sources"),
-        sources.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No saved sources"), "Save a repo as a source to re-import it on a schedule.") :
-        el("div", { class: "table-wrap" }, el("table", { class: "ledger" },
-          el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "Source"), el("th", {}, "Kind"), el("th", {}, "Refresh"), el("th", {}, "Last run"), el("th", { class: "right" }, "Actions"))),
-          body))),
+      checkPanel,
+      el("div", { class: "panel" }, el("h2", {}, "Tracked sources"), sourcesBox),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }

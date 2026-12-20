@@ -1,8 +1,18 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { db } from "../db.ts";
-import { importFromUrl } from "../ingest/import.ts";
+import {
+  importFromUrl,
+  previewImport,
+  checkSourceUpdates,
+  syncSource,
+  syncSingleSkill,
+  normalizeNamePrefix,
+  resolveSourceAuthor,
+  findExistingSourceByUrl,
+} from "../ingest/import.ts";
 import { parseSource } from "../ingest/fetchers.ts";
+import { computeVersionContentHash } from "../skills/service.ts";
 import { requireAdmin, requireEditor, isAdmin, auditActor, type Actor } from "../auth.ts";
 import { runChat, parseProposals } from "../ai/chat.ts";
 
@@ -18,28 +28,24 @@ export function registerOpsRoutes(app: FastifyInstance) {
     // dry run: fetch + scan, store nothing
     scope.post("/api/import/preview", async (req, reply) => {
       const actor = actorOf(req);
-      const p = z.object({ url: z.string().min(4) }).parse(req.body);
+      const p = z
+        .object({
+          url: z.string().min(4),
+          author: z.string().max(64).optional(),
+          name_prefix: z.string().max(32).optional(),
+          adopt_unlinked: z.boolean().optional(),
+        })
+        .parse(req.body);
       try {
         const parsed = parseSource(p.url);
         if (parsed.kind === "local" && !isAdmin(actor)) {
           return reply.code(403).send({ error: "local path import is restricted to admins" });
         }
-        const { fetchSource } = await import("../ingest/fetchers.ts");
-        const { scanDir } = await import("../ingest/scanner.ts");
-        const fetched = await fetchSource(parsed);
-        try {
-          const found = scanDir(fetched.dir);
-          return found.map((f) => ({
-            name: f.name,
-            description: String(f.frontmatter.description ?? ""),
-            version: String((f.frontmatter.metadata as any)?.version ?? f.frontmatter.version ?? ""),
-            files: f.files.map((x) => x.path),
-            security_flags: f.security_flags,
-            notes: f.notes,
-          }));
-        } finally {
-          fetched.cleanup();
-        }
+        return await previewImport(p.url, {
+          author: p.author,
+          namePrefix: p.name_prefix,
+          adoptUnlinked: p.adopt_unlinked,
+        });
       } catch (e: any) {
         return reply.code(400).send({ error: String(e.message) });
       }
@@ -48,18 +54,128 @@ export function registerOpsRoutes(app: FastifyInstance) {
     scope.post("/api/import/run", async (req, reply) => {
       const actor = actorOf(req);
       const parsedBody = z
-        .object({ url: z.string().min(4), skills: z.array(z.string().min(1)).min(1).optional() })
+        .object({
+          url: z.string().min(4),
+          skills: z.array(z.string().min(1)).min(1).optional(),
+          author: z.string().max(64).optional(),
+          name_prefix: z.string().max(32).optional(),
+          sync_mode: z.enum(["all", "selected"]).optional(),
+          require_approval: z.boolean().optional(),
+          adopt_unlinked: z.boolean().optional(),
+          auto_refresh_hours: z.number().int().min(1).nullable().optional(),
+        })
         .safeParse(req.body);
       if (!parsedBody.success) return reply.code(400).send({ error: parsedBody.error.issues[0]?.message ?? "invalid body" });
       const p = parsedBody.data;
+      if (p.auto_refresh_hours != null && !isAdmin(actor)) {
+        return reply.code(403).send({ error: "auto-refresh schedules are restricted to admins" });
+      }
       try {
         const parsedSrc = parseSource(p.url);
         if (parsedSrc.kind === "local" && !isAdmin(actor)) {
           return reply.code(403).send({ error: "local path import is restricted to admins" });
         }
-        return await importFromUrl(p.url, actor.id, p.skills);
+        const existingSrc = findExistingSourceByUrl(p.url);
+        const attemptsPolicyChange =
+          p.author !== undefined ||
+          p.name_prefix !== undefined ||
+          p.sync_mode !== undefined ||
+          p.require_approval !== undefined ||
+          p.auto_refresh_hours !== undefined;
+        if (existingSrc && !isAdmin(actor) && attemptsPolicyChange) {
+          return reply.code(403).send({ error: "modifying existing source settings is restricted to admins" });
+        }
+        const actorKind: "admin" | "user" = actor.kind === "user" ? "user" : "admin";
+        return await importFromUrl(p.url, actor.id, p.skills, {
+          author: p.author,
+          namePrefix: p.name_prefix,
+          syncMode: p.sync_mode,
+          requireApproval: p.require_approval,
+          adoptUnlinked: p.adopt_unlinked,
+          autoRefreshHours: isAdmin(actor) ? p.auto_refresh_hours : undefined,
+          allowPolicyUpdate: isAdmin(actor),
+          actor: { kind: actorKind, id: actor.id },
+        });
       } catch (e: any) {
         return reply.code(400).send({ error: String(e.message) });
+      }
+    });
+
+    // Sources read / check / manual sync (Editor + Admin)
+    scope.get("/api/sources", async (req) => {
+      const actor = actorOf(req);
+      const rows = db
+        .prepare(
+          `SELECT src.*,
+             (SELECT COUNT(*) FROM skills s WHERE s.source_id = src.id) AS skill_count,
+             (SELECT COUNT(*) FROM skills s WHERE s.source_id = src.id AND s.upstream_status = 'removed') AS removed_count,
+             (SELECT COUNT(*) FROM skill_versions v JOIN skills s ON s.id = v.skill_id WHERE s.source_id = src.id AND v.status = 'pending') AS pending_count
+           FROM sources src
+           ORDER BY src.id DESC`,
+        )
+        .all() as any[];
+      if (isAdmin(actor)) return rows;
+      return rows.map((r) => (r.kind === "local" ? { ...r, url: "(local source — admin only)" } : r));
+    });
+
+    scope.post("/api/sources/:id/check", async (req, reply) => {
+      const actor = actorOf(req);
+      const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
+      const src = db.prepare("SELECT * FROM sources WHERE id = ?").get(id) as any;
+      if (!src) return reply.code(404).send({ error: "not found" });
+      if (src.kind === "local" && !isAdmin(actor)) {
+        return reply.code(403).send({ error: "local path sync is restricted to admins" });
+      }
+      try {
+        return await checkSourceUpdates(id);
+      } catch (e: any) {
+        return reply.code(400).send({ error: String(e.message) });
+      }
+    });
+
+    scope.post("/api/sources/:id/run", async (req, reply) => {
+      const actor = actorOf(req);
+      const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
+      const p = z
+        .object({
+          skills: z.array(z.string().min(1)).min(1).optional(),
+          adopt_unlinked: z.boolean().optional(),
+        })
+        .parse((req as any).body ?? {});
+      const src = db.prepare("SELECT * FROM sources WHERE id = ?").get(id) as any;
+      if (!src) return reply.code(404).send({ error: "not found" });
+      if (src.kind === "local" && !isAdmin(actor)) {
+        return reply.code(403).send({ error: "local path sync is restricted to admins" });
+      }
+      try {
+        const actorKind: "admin" | "user" = actor.kind === "user" ? "user" : "admin";
+        return await syncSource(id, actor.id, {
+          only: p.skills,
+          adoptUnlinked: p.adopt_unlinked,
+          actor: { kind: actorKind, id: actor.id },
+        });
+      } catch (e: any) {
+        return reply.code(400).send({ error: String(e.message) });
+      }
+    });
+
+    scope.post("/api/skills/:name/sync", async (req, reply) => {
+      const actor = actorOf(req);
+      const { name } = z.object({ name: z.string().min(1) }).parse((req as any).params);
+      const s = db.prepare("SELECT source_id FROM skills WHERE name = ?").get(name) as { source_id: number | null } | undefined;
+      if (!s) return reply.code(404).send({ error: `skill '${name}' not found` });
+      if (!s.source_id) return reply.code(400).send({ error: `skill '${name}' is not linked to an upstream source` });
+      const src = db.prepare("SELECT kind FROM sources WHERE id = ?").get(s.source_id) as { kind: string } | undefined;
+      if (src?.kind === "local" && !isAdmin(actor)) {
+        return reply.code(403).send({ error: "local path sync is restricted to admins" });
+      }
+      try {
+        const actorKind: "admin" | "user" = actor.kind === "user" ? "user" : "admin";
+        return await syncSingleSkill(name, actor.id, { kind: actorKind, id: actor.id });
+      } catch (e: any) {
+        const msg = String(e.message);
+        const code = msg.includes("not found") ? 404 : 400;
+        return reply.code(code).send({ error: msg });
       }
     });
 
@@ -207,7 +323,7 @@ export function registerOpsRoutes(app: FastifyInstance) {
         const r = db.prepare("INSERT INTO categories (name) VALUES (?)").run(p.category);
         cat = { id: Number(r.lastInsertRowid) };
       }
-      db.prepare("UPDATE skills SET category_id = ? WHERE name = ?").run(cat.id, p.skill);
+      db.prepare("UPDATE skills SET category_id = ?, category_overridden = 1 WHERE name = ?").run(cat.id, p.skill);
       auditActor(actorOf(req), "ai.apply.categorize", p);
       return { ok: true };
     });
@@ -219,28 +335,96 @@ export function registerOpsRoutes(app: FastifyInstance) {
       const fm = JSON.parse(v.frontmatter_json);
       fm.description = p.description;
       db.prepare("UPDATE skill_versions SET frontmatter_json = ? WHERE id = ?").run(JSON.stringify(fm), p.version_id);
+      const newHash = computeVersionContentHash(p.version_id);
+      if (newHash) {
+        db.prepare("UPDATE skill_versions SET content_hash = ? WHERE id = ?").run(newHash, p.version_id);
+      }
       auditActor(actorOf(req), "ai.apply.description", { version_id: p.version_id });
       return { ok: true };
     });
   });
 
-  // ---------- ADMIN ONLY: recurring sources & batch AI jobs ----------
+  // ---------- ADMIN ONLY: source config/delete & batch AI jobs ----------
   app.register(async (scope) => {
     scope.addHook("preHandler", requireAdmin);
 
-    scope.get("/api/sources", async () => db.prepare("SELECT * FROM sources ORDER BY id DESC").all());
-
     scope.post("/api/sources", async (req, reply) => {
       const p = z
-        .object({ url: z.string().min(4), auto_refresh_hours: z.number().nullable().default(null) })
+        .object({
+          url: z.string().min(4),
+          author: z.string().max(64).optional(),
+          name_prefix: z.string().max(32).optional(),
+          sync_mode: z.enum(["all", "selected"]).default("all"),
+          require_approval: z.boolean().default(false),
+          auto_refresh_hours: z.number().int().min(1).nullable().default(null),
+        })
         .parse(req.body);
       const parsed = parseSource(p.url);
+      const existing = db.prepare("SELECT id FROM sources WHERE canonical_key = ? OR url = ?").get(parsed.canonicalKey, p.url) as any;
+      if (existing) {
+        return reply.code(409).send({ error: "source already exists", id: existing.id });
+      }
+      const author = resolveSourceAuthor(parsed, p.author);
+      const prefix = normalizeNamePrefix(p.name_prefix);
       const r = db
-        .prepare("INSERT INTO sources (url, kind, auto_refresh_hours) VALUES (?,?,?)")
-        .run(p.url, parsed.kind, p.auto_refresh_hours);
-      auditActor(actorOf(req), "source.create", { url: p.url, kind: parsed.kind });
+        .prepare(
+          `INSERT INTO sources (
+            url, kind, canonical_key, author, ref, subpath, name_prefix, sync_mode, require_approval, auto_refresh_hours
+          ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          p.url,
+          parsed.kind,
+          parsed.canonicalKey,
+          author,
+          parsed.ref ?? null,
+          parsed.subpath ?? null,
+          prefix,
+          p.sync_mode,
+          p.require_approval ? 1 : 0,
+          p.auto_refresh_hours,
+        );
+      auditActor(actorOf(req), "source.create", { url: p.url, kind: parsed.kind, author });
       reply.code(201);
-      return { id: Number(r.lastInsertRowid), kind: parsed.kind };
+      return { id: Number(r.lastInsertRowid), kind: parsed.kind, author, name_prefix: prefix };
+    });
+
+    scope.patch("/api/sources/:id", async (req, reply) => {
+      const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
+      const p = z
+        .object({
+          author: z.string().max(64).nullable().optional(),
+          name_prefix: z.string().max(32).optional(),
+          sync_mode: z.enum(["all", "selected"]).optional(),
+          require_approval: z.boolean().optional(),
+          auto_refresh_hours: z.number().int().min(1).nullable().optional(),
+          enabled: z.boolean().optional(),
+        })
+        .parse(req.body ?? {});
+      const src = db.prepare("SELECT * FROM sources WHERE id = ?").get(id) as any;
+      if (!src) return reply.code(404).send({ error: "not found" });
+      const parsed = parseSource(src.url);
+      if (p.author !== undefined) {
+        const author = p.author ? resolveSourceAuthor(parsed, p.author) : resolveSourceAuthor(parsed, undefined);
+        db.prepare("UPDATE sources SET author = ? WHERE id = ?").run(author, id);
+      }
+      if (p.name_prefix !== undefined) {
+        db.prepare("UPDATE sources SET name_prefix = ? WHERE id = ?").run(normalizeNamePrefix(p.name_prefix), id);
+      }
+      if (p.sync_mode !== undefined) {
+        db.prepare("UPDATE sources SET sync_mode = ? WHERE id = ?").run(p.sync_mode, id);
+      }
+      if (p.require_approval !== undefined) {
+        db.prepare("UPDATE sources SET require_approval = ? WHERE id = ?").run(p.require_approval ? 1 : 0, id);
+      }
+      if (p.auto_refresh_hours !== undefined) {
+        db.prepare("UPDATE sources SET auto_refresh_hours = ? WHERE id = ?").run(p.auto_refresh_hours, id);
+      }
+      if (p.enabled !== undefined) {
+        db.prepare("UPDATE sources SET enabled = ? WHERE id = ?").run(p.enabled ? 1 : 0, id);
+      }
+      auditActor(actorOf(req), "source.update", { id, ...p });
+      return db.prepare("SELECT * FROM sources WHERE id = ?").get(id);
     });
 
     scope.delete("/api/sources/:id", async (req) => {
@@ -248,26 +432,6 @@ export function registerOpsRoutes(app: FastifyInstance) {
       db.prepare("DELETE FROM sources WHERE id = ?").run(id);
       auditActor(actorOf(req), "source.delete", { id });
       return { ok: true };
-    });
-
-    scope.post("/api/sources/:id/run", async (req, reply) => {
-      const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
-      const src = db.prepare("SELECT * FROM sources WHERE id = ?").get(id) as any;
-      if (!src) return reply.code(404).send({ error: "not found" });
-      try {
-        const { items } = await importFromUrl(src.url, actorOf(req).id);
-        db.prepare("UPDATE sources SET last_run_at = datetime('now'), last_status = ? WHERE id = ?").run(
-          `ok: ${items.filter((i) => i.action !== "error" && i.action !== "skipped").length} imported`,
-          id,
-        );
-        return { items };
-      } catch (e: any) {
-        db.prepare("UPDATE sources SET last_run_at = datetime('now'), last_status = ? WHERE id = ?").run(
-          `error: ${String(e.message).slice(0, 200)}`,
-          id,
-        );
-        return reply.code(400).send({ error: String(e.message) });
-      }
     });
 
     scope.post("/api/ai/jobs", async (req, reply) => {

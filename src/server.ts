@@ -13,6 +13,7 @@ import { registerMcp } from "./mcp/server.ts";
 import { registerOpsRoutes } from "./routes/ops.ts";
 import { startAiWorker } from "./ai/jobs.ts";
 import { startSourceScheduler } from "./routes/scheduler.ts";
+import { backfillSources } from "./ingest/import.ts";
 
 const app = Fastify({ logger: false, bodyLimit: 30 * 1024 * 1024, trustProxy: config.TRUST_PROXY });
 
@@ -28,6 +29,7 @@ app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string
 });
 
 await initDb(config.DB_PATH);
+backfillSources();
 
 // first boot: create break-glass admin token (env or generated, printed once)
 const adminRow = db.prepare("SELECT COUNT(*) n FROM admins").get() as { n: number };

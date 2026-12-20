@@ -1,7 +1,7 @@
-import matter from "gray-matter";
 import * as semver from "semver";
 import { db, audit, sha256 } from "../db.ts";
 import { lintSkill } from "./lint.ts";
+import { safeMatter } from "./frontmatter.ts";
 
 export { semver };
 
@@ -23,6 +23,9 @@ export interface PublishInput {
   createIfMissing?: boolean;
   source?: "manual" | "ingest" | "client";
   description?: string; // for createIfMissing
+  bodyAlreadyStripped?: boolean;
+  forcePending?: boolean;
+  fromUpstream?: boolean;
 }
 
 export interface ResolvedSkill {
@@ -36,6 +39,76 @@ export interface ResolvedSkill {
   description: string;
   frontmatter: Record<string, unknown>;
   pin: string;
+  author: string | null;
+  source_url: string | null;
+}
+
+function canonicalizeValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonicalizeValue);
+  if (v && typeof v === "object" && !(v instanceof Date)) {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      const val = (v as Record<string, unknown>)[k];
+      if (val !== undefined) out[k] = canonicalizeValue(val);
+    }
+    return out;
+  }
+  if (v instanceof Date) return v.toISOString();
+  return v;
+}
+
+function computeSkillContentHashFromHashes(
+  frontmatter: Record<string, unknown>,
+  body: string,
+  fileHashes: { path: string; sha256: string }[],
+): string {
+  const normalizedFiles = fileHashes
+    .filter((f) => f.path !== "SKILL.md")
+    .map((f) => ({ path: f.path, sha256: f.sha256 }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const payload = {
+    frontmatter: canonicalizeValue(frontmatter),
+    body: body.trim(),
+    files: normalizedFiles,
+  };
+  return sha256(JSON.stringify(payload));
+}
+
+export function computeSkillContentHash(
+  frontmatter: Record<string, unknown>,
+  body: string,
+  files: { path: string; content: Buffer }[],
+): string {
+  return computeSkillContentHashFromHashes(
+    frontmatter,
+    body,
+    files.map((f) => ({ path: f.path, sha256: sha256(f.content) })),
+  );
+}
+
+export function computeVersionContentHash(versionId: number): string | null {
+  const v = db
+    .prepare("SELECT body, frontmatter_json FROM skill_versions WHERE id = ?")
+    .get(versionId) as { body: string; frontmatter_json: string } | undefined;
+  if (!v) return null;
+  let fm: Record<string, unknown> = {};
+  try {
+    fm = JSON.parse(v.frontmatter_json || "{}");
+  } catch {
+    fm = {};
+  }
+  const files = db
+    .prepare("SELECT path, sha256 FROM skill_files WHERE skill_version_id = ? ORDER BY path")
+    .all(versionId) as { path: string; sha256: string }[];
+  return computeSkillContentHashFromHashes(fm, v.body, files);
+}
+
+function resolvedAuthor(sourceAuthor: string | null | undefined, fm: Record<string, unknown>): string | null {
+  if (sourceAuthor) return sourceAuthor;
+  const metaAuthor = (fm.metadata as Record<string, unknown> | undefined)?.author;
+  if (typeof metaAuthor === "string" && metaAuthor.trim()) return metaAuthor.trim();
+  if (typeof fm.author === "string" && fm.author.trim()) return fm.author.trim();
+  return null;
 }
 
 const ALLOWED_DIRS = ["references/", "assets/", "scripts/"];
@@ -71,11 +144,17 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
   // parse: body may already be frontmatter-stripped, or full SKILL.md
   let fm = input.frontmatter ?? {};
   let body = input.body;
-  const raw = input.body.trimStart();
-  if (raw.startsWith("---")) {
-    const parsed = matter(input.body);
-    fm = { ...fm, ...parsed.data };
-    body = parsed.content;
+  if (!input.bodyAlreadyStripped) {
+    const raw = input.body.trimStart();
+    if (raw.startsWith("---")) {
+      try {
+        const parsed = safeMatter(input.body);
+        fm = { ...fm, ...parsed.data };
+        body = parsed.content;
+      } catch (e: any) {
+        return { ok: false, error: `invalid frontmatter: ${e.message}` };
+      }
+    }
   }
   if (!fm.name) fm.name = input.skillName;
 
@@ -103,11 +182,11 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
   });
   if (!lint.ok) return { ok: false, error: "lint failed", lint };
 
-  const status = input.authorKind === "admin" ? "approved" : "pending";
+  const status = input.forcePending ? "pending" : input.authorKind === "admin" ? "approved" : "pending";
   try {
     const r = db
       .prepare(
-        "INSERT INTO skill_versions (skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, source_url) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO skill_versions (skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, source_url, from_upstream) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         skill.id,
@@ -121,6 +200,7 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
         input.authorTokenId ?? null,
         input.authorUserId ?? null,
         input.sourceUrl ?? null,
+        input.fromUpstream ? 1 : 0,
       );
     const versionId = Number(r.lastInsertRowid);
     if (input.files?.length) {
@@ -139,6 +219,10 @@ export function publishVersion(input: PublishInput): { ok: boolean; error?: stri
           .all(prev.id) as any[];
         if (inherited.length) storeFiles(versionId, inherited.map((f) => ({ path: f.path, content: Buffer.from(f.content) })));
       }
+    }
+    const contentHash = computeVersionContentHash(versionId);
+    if (contentHash) {
+      db.prepare("UPDATE skill_versions SET content_hash = ? WHERE id = ?").run(contentHash, versionId);
     }
 
     if (status === "approved") {
@@ -178,10 +262,17 @@ export function approveVersion(versionId: number, makeCurrent: boolean, reviewer
   const reviewerUserId = reviewer?.kind === "user" ? reviewer.id : null;
   db.prepare("UPDATE skill_versions SET status = 'approved', reviewed_by_user_id = ? WHERE id = ?").run(reviewerUserId, versionId);
   if (makeCurrent || !v.skill_id) {
-    db.prepare("UPDATE skills SET current_version_id = ?, status = 'published', updated_at = datetime('now') WHERE id = ?").run(
+    db.prepare("UPDATE skills SET current_version_id = ?, status = 'published', security_flags_json = '[]', updated_at = datetime('now') WHERE id = ?").run(
       versionId,
       v.skill_id,
     );
+    const skillRow = db.prepare("SELECT source_id FROM skills WHERE id = ?").get(v.skill_id) as { source_id: number | null } | undefined;
+    if (skillRow?.source_id != null && (v.from_upstream === 1 || v.source_url)) {
+      const hash = v.content_hash ?? computeVersionContentHash(versionId);
+      if (hash) {
+        db.prepare("UPDATE skills SET upstream_content_hash = ? WHERE id = ?").run(hash, v.skill_id);
+      }
+    }
   } else {
     const s = db.prepare("SELECT status FROM skills WHERE id = ?").get(v.skill_id) as any;
     if (s && s.status === "draft") {
@@ -241,8 +332,10 @@ function resolveVersion(skillId: number, currentVersionId: number | null, pin: s
 export function resolveAllPublished(): ResolvedSkill[] {
   const rows = db
     .prepare(
-      `SELECT s.id, s.name, s.status, s.current_version_id, c.name AS category
-       FROM skills s LEFT JOIN categories c ON c.id = s.category_id
+      `SELECT s.id, s.name, s.status, s.current_version_id, s.upstream_url, c.name AS category, src.author AS source_author
+       FROM skills s
+       LEFT JOIN categories c ON c.id = s.category_id
+       LEFT JOIN sources src ON src.id = s.source_id
        WHERE s.status = 'published' ORDER BY s.name`,
     )
     .all() as any[];
@@ -250,7 +343,7 @@ export function resolveAllPublished(): ResolvedSkill[] {
   for (const s of rows) {
     const v = resolveVersion(s.id, s.current_version_id, "latest");
     if (!v) continue;
-    const full = db.prepare("SELECT frontmatter_json FROM skill_versions WHERE id = ?").get(v.id) as any;
+    const full = db.prepare("SELECT frontmatter_json, source_url FROM skill_versions WHERE id = ?").get(v.id) as any;
     const fm = JSON.parse(full.frontmatter_json);
     out.push({
       skill_id: s.id,
@@ -263,6 +356,8 @@ export function resolveAllPublished(): ResolvedSkill[] {
       description: String(fm.description ?? ""),
       frontmatter: fm,
       pin: "latest",
+      author: resolvedAuthor(s.source_author, fm),
+      source_url: s.upstream_url ?? full.source_url ?? null,
     });
   }
   return out;
@@ -315,16 +410,39 @@ export function restoreSkill(snap: SkillSnapshot): boolean {
   const s = snap.skill;
   // references must still exist — FK failures would abort the whole restore
   const categoryId = s.category_id && db.prepare("SELECT id FROM categories WHERE id = ?").get(s.category_id) ? s.category_id : null;
+  const sourceId = s.source_id && db.prepare("SELECT id FROM sources WHERE id = ?").get(s.source_id) ? s.source_id : null;
   const r = db
     .prepare(
-      "INSERT INTO skills (id, name, category_id, owner_user_id, status, source, security_flags_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      `INSERT INTO skills (
+        id, name, category_id, owner_user_id, status, source, security_flags_json,
+        source_id, upstream_path, upstream_url, upstream_commit, upstream_content_hash, upstream_category, upstream_status, category_overridden,
+        created_at, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     )
-    .run(s.id, s.name, categoryId, s.owner_user_id ?? null, s.status, s.source, s.security_flags_json, s.created_at, s.updated_at);
+    .run(
+      s.id,
+      s.name,
+      categoryId,
+      s.owner_user_id ?? null,
+      s.status,
+      s.source,
+      s.security_flags_json,
+      sourceId,
+      s.upstream_path ?? null,
+      s.upstream_url ?? null,
+      s.upstream_commit ?? null,
+      s.upstream_content_hash ?? null,
+      s.upstream_category ?? null,
+      s.upstream_status ?? "ok",
+      s.category_overridden ?? 0,
+      s.created_at,
+      s.updated_at,
+    );
   const skillId = Number(r.lastInsertRowid);
   for (const v of snap.versions as any[]) {
     const vr = db
       .prepare(
-        "INSERT INTO skill_versions (id, skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, reviewed_by_user_id, source_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO skill_versions (id, skill_id, semver, body, frontmatter_json, lint_score, lint_report_json, status, author_kind, author_token_id, author_user_id, reviewed_by_user_id, source_url, from_upstream, content_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         v.id,
@@ -340,6 +458,8 @@ export function restoreSkill(snap: SkillSnapshot): boolean {
         v.author_user_id ?? null,
         v.reviewed_by_user_id ?? null,
         v.source_url,
+        v.from_upstream ?? 0,
+        v.content_hash ?? null,
         v.created_at,
       );
     const versionId = Number(vr.lastInsertRowid);
@@ -379,14 +499,17 @@ export function resolveVisibleSkills(tokenId: number): ResolvedSkill[] {
   for (const [skillId, pin] of skillIds) {
     const s = db
       .prepare(
-        `SELECT s.id, s.name, s.status, s.current_version_id, c.name AS category
-         FROM skills s LEFT JOIN categories c ON c.id = s.category_id WHERE s.id = ?`,
+        `SELECT s.id, s.name, s.status, s.current_version_id, s.upstream_url, c.name AS category, src.author AS source_author
+         FROM skills s
+         LEFT JOIN categories c ON c.id = s.category_id
+         LEFT JOIN sources src ON src.id = s.source_id
+         WHERE s.id = ?`,
       )
       .get(skillId) as any;
     if (!s || s.status !== "published") continue;
     const v = resolveVersion(skillId, s.current_version_id, pin);
     if (!v) continue;
-    const full = db.prepare("SELECT frontmatter_json FROM skill_versions WHERE id = ?").get(v.id) as any;
+    const full = db.prepare("SELECT frontmatter_json, source_url FROM skill_versions WHERE id = ?").get(v.id) as any;
     const fm = JSON.parse(full.frontmatter_json);
     out.push({
       skill_id: s.id,
@@ -399,6 +522,8 @@ export function resolveVisibleSkills(tokenId: number): ResolvedSkill[] {
       description: String(fm.description ?? ""),
       frontmatter: fm,
       pin,
+      author: resolvedAuthor(s.source_author, fm),
+      source_url: s.upstream_url ?? full.source_url ?? null,
     });
   }
   out.sort((a, b) => a.name.localeCompare(b.name));
@@ -408,8 +533,11 @@ export function resolveVisibleSkills(tokenId: number): ResolvedSkill[] {
 export function getResolved(skillName: string, version?: string): { resolved: ResolvedSkill; body: string } | null {
   const s = db
     .prepare(
-      `SELECT s.id, s.name, s.status, s.current_version_id, c.name AS category
-       FROM skills s LEFT JOIN categories c ON c.id = s.category_id WHERE s.name = ? AND s.status = 'published'`,
+      `SELECT s.id, s.name, s.status, s.current_version_id, s.upstream_url, c.name AS category, src.author AS source_author
+       FROM skills s
+       LEFT JOIN categories c ON c.id = s.category_id
+       LEFT JOIN sources src ON src.id = s.source_id
+       WHERE s.name = ? AND s.status = 'published'`,
     )
     .get(skillName) as any;
   if (!s) return null;
@@ -422,7 +550,8 @@ export function getResolved(skillName: string, version?: string): { resolved: Re
     v = db.prepare("SELECT id, semver FROM skill_versions WHERE id = ? AND status = 'approved'").get(s.current_version_id);
   }
   if (!v) return null;
-  const full = db.prepare("SELECT body, frontmatter_json FROM skill_versions WHERE id = ?").get(v.id) as any;
+  const full = db.prepare("SELECT body, frontmatter_json, source_url FROM skill_versions WHERE id = ?").get(v.id) as any;
+  const fm = JSON.parse(full.frontmatter_json);
   return {
     resolved: {
       skill_id: s.id,
@@ -432,9 +561,11 @@ export function getResolved(skillName: string, version?: string): { resolved: Re
       tags: tagsOf(s.id),
       version_id: v.id,
       semver: v.semver,
-      description: String(JSON.parse(full.frontmatter_json).description ?? ""),
-      frontmatter: JSON.parse(full.frontmatter_json),
+      description: String(fm.description ?? ""),
+      frontmatter: fm,
       pin: "latest",
+      author: resolvedAuthor(s.source_author, fm),
+      source_url: s.upstream_url ?? full.source_url ?? null,
     },
     body: full.body,
   };

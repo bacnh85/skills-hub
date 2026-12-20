@@ -58,6 +58,8 @@ function buildMcpServer(actor: Actor): McpServer {
                 description: s.description,
                 category: s.category,
                 tags: s.tags,
+                author: s.author,
+                source_url: s.source_url,
               })),
               null,
               2,
@@ -80,6 +82,8 @@ function buildMcpServer(actor: Actor): McpServer {
           s.name.toLowerCase().includes(q) ||
           s.description.toLowerCase().includes(q) ||
           s.category?.toLowerCase().includes(q) ||
+          s.author?.toLowerCase().includes(q) ||
+          s.source_url?.toLowerCase().includes(q) ||
           s.tags.some((t) => t.toLowerCase().includes(q)) ||
           JSON.stringify(s.frontmatter.metadata ?? {})
             .toLowerCase()
@@ -152,11 +156,15 @@ function buildMcpServer(actor: Actor): McpServer {
           content: [{ type: "text", text: `Error: skill '${name}' not found` }],
         };
       const manifest = listVersionFiles(r.resolved.version_id);
+      const provenance: string[] = [];
+      if (r.resolved.author) provenance.push(`Author: ${r.resolved.author}`);
+      if (r.resolved.source_url) provenance.push(`Source: ${r.resolved.source_url}`);
+      const provBlock = provenance.length ? `${provenance.join(" | ")}\n\n` : "";
       return {
         content: [
           {
             type: "text",
-            text: `# ${r.resolved.name} v${r.resolved.semver}\n\n${r.body}\n\n## Bundled files (use skills_get_file to read)\n${
+            text: `# ${r.resolved.name} v${r.resolved.semver}\n\n${provBlock}${r.body}\n\n## Bundled files (use skills_get_file to read)\n${
               manifest.length
                 ? manifest
                     .map(
