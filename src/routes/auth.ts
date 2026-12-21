@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { db, audit, hashPassword, verifyPassword, genToken, sha256 } from "../db.ts";
-import { config, oidcConfig, effectiveBaseUrl } from "../config.ts";
+import { config, oidcConfig, effectiveBaseUrl, timezoneConfig } from "../config.ts";
 import {
   createSession,
   deleteSession,
@@ -106,6 +106,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: "admin",
       groups: [],
       has_password: true,
+      timezone: timezoneConfig().effective,
     };
   });
 
@@ -148,6 +149,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: user.role,
       groups,
       has_password: true,
+      timezone: timezoneConfig().effective,
     };
   });
 
@@ -162,7 +164,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
     const session = createSession({ adminId: admin.id }, "admin_token", req);
     setSessionCookie(reply, session, req);
     audit("admin", admin.id, "auth.login.admin_token", {});
-    return { kind: "admin", id: admin.id, name: admin.name, display_name: admin.name, role: "admin", groups: [] };
+    return { kind: "admin", id: admin.id, name: admin.name, display_name: admin.name, role: "admin", groups: [], timezone: timezoneConfig().effective };
   });
 
   // Logout (works even if session already expired)
@@ -370,6 +372,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         role: actor.role,
         groups: actor.groups,
         has_password: actor.has_password,
+        timezone: timezoneConfig().effective,
       };
     }
     return {
@@ -380,6 +383,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: "admin",
       groups: [],
       has_password: false,
+      timezone: timezoneConfig().effective,
     };
   });
 

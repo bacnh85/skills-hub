@@ -59,6 +59,7 @@ before(async () => {
       PORT: String(PORT),
       DB_PATH: join(dataDir, "test.db"),
       ADMIN_TOKEN: ADMIN,
+      TZ: "",
       ALLOW_LOCAL_INGEST: "true",
       AI_BASE_URL: `http://localhost:${AI_PORT}/v1`,
       AI_MODEL: "stub",
@@ -1459,5 +1460,245 @@ test("18. review regressions: gray-matter safety, body leading ---, editor polic
     assert.deepEqual((await api("/api/skills/sec-fix")).body.security_flags, [], "clean upstream update must clear stale security flags");
   } finally {
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("19. display timezone: default auto, settings override, validation, RBAC, /api/me, and TZ env fallback", async () => {
+  // 1. Default state (TZ="" in main server env)
+  const s0 = await settingsApi("/api/settings");
+  assert.equal(s0.status, 200);
+  assert.deepEqual(s0.body.timezone, {
+    effective: null,
+    configured: "auto",
+    source: "unset",
+    env_value: null,
+  });
+  const me0 = await api("/api/me");
+  assert.equal(me0.status, 200);
+  assert.equal(me0.body.timezone, null);
+
+  // 2. Admin sets a specific IANA timezone -> live on /api/settings, /api/me, and audited
+  const set1 = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "Asia/Ho_Chi_Minh" }),
+  });
+  assert.equal(set1.status, 200);
+  assert.deepEqual(set1.body.timezone, {
+    effective: "Asia/Ho_Chi_Minh",
+    configured: "Asia/Ho_Chi_Minh",
+    source: "settings",
+    env_value: null,
+  });
+  assert.deepEqual((await settingsApi("/api/settings")).body.timezone, set1.body.timezone);
+  assert.equal((await api("/api/me")).body.timezone, "Asia/Ho_Chi_Minh");
+
+  const auditRows = await api("/api/audit?limit=20");
+  assert.ok(auditRows.body.some((a: any) => a.action === "settings.timezone.update"), "timezone change must be audited");
+
+  // 3. Invalid timezone rejected with 400
+  const bad = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "Mars/Olympus_Mons" }),
+  });
+  assert.equal(bad.status, 400);
+  assert.equal((await api("/api/me")).body.timezone, "Asia/Ho_Chi_Minh");
+
+  // 4. Auth login endpoints return effective timezone immediately (no reload required)
+  //    Non-admin (editor) cannot change timezone (403), but receives effective timezone on /api/me and /auth/login
+  const edLogin = await fetch(`${BASE}/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "ed@example.com", password: "EditorPassword123!" }),
+  });
+  assert.equal(edLogin.status, 200);
+  const edLoginBody = await edLogin.json();
+  assert.equal(edLoginBody.timezone, "Asia/Ho_Chi_Minh");
+  const edCookie = edLogin.headers.getSetCookie()[0]!.split(";")[0]!;
+  const edMe = await fetch(`${BASE}/api/me`, { headers: { cookie: edCookie } });
+  assert.equal(edMe.status, 200);
+  assert.equal((await edMe.json()).timezone, "Asia/Ho_Chi_Minh");
+  const edPut = await fetch(`${BASE}/api/settings/timezone`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie: edCookie },
+    body: JSON.stringify({ timezone: "UTC" }),
+  });
+  assert.equal(edPut.status, 403);
+
+  // Admin token login endpoint also returns effective timezone, and cookie-auth PUT enforces CSRF
+  const adminLogin = await fetch(`${BASE}/auth/admin-token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: ADMIN }),
+  });
+  assert.equal(adminLogin.status, 200);
+  assert.equal((await adminLogin.json()).timezone, "Asia/Ho_Chi_Minh");
+  const adminCookie = adminLogin.headers.getSetCookie()[0]!.split(";")[0]!;
+  const csrfBad = await fetch(`${BASE}/api/settings/timezone`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie: adminCookie, origin: "https://evil.example" },
+    body: JSON.stringify({ timezone: "UTC" }),
+  });
+  assert.equal(csrfBad.status, 403);
+
+  // 4b. Case-insensitive & UTC alias normalization, malformed/overlong payloads rejected
+  const setUtcAlias = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "utc" }),
+  });
+  assert.equal(setUtcAlias.status, 200);
+  assert.equal(setUtcAlias.body.timezone.effective, "UTC");
+  assert.equal(setUtcAlias.body.timezone.configured, "UTC");
+
+  const setEtcUtc = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "Etc/UTC" }),
+  });
+  assert.equal(setEtcUtc.status, 200);
+  assert.equal(setEtcUtc.body.timezone.effective, "UTC");
+
+  const setLower = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "asia/ho_chi_minh" }),
+  });
+  assert.equal(setLower.status, 200);
+  assert.equal(setLower.body.timezone.effective, "Asia/Ho_Chi_Minh");
+
+  assert.equal((await settingsApi("/api/settings/timezone", { method: "PUT", body: JSON.stringify({ timezone: 123 }) })).status, 400);
+  assert.equal((await settingsApi("/api/settings/timezone", { method: "PUT", body: JSON.stringify({ timezone: "a".repeat(120) }) })).status, 400);
+
+  // 5. Explicit "auto" (case-insensitive) sets source=settings, effective=null; null / "" / whitespace clears back to unset
+  const setAuto = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "AUTO" }),
+  });
+  assert.equal(setAuto.status, 200);
+  assert.deepEqual(setAuto.body.timezone, {
+    effective: null,
+    configured: "auto",
+    source: "settings",
+    env_value: null,
+  });
+  assert.equal((await api("/api/me")).body.timezone, null);
+
+  const resetEmpty = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: "   " }),
+  });
+  assert.equal(resetEmpty.status, 200);
+  assert.deepEqual(resetEmpty.body.timezone, {
+    effective: null,
+    configured: "auto",
+    source: "unset",
+    env_value: null,
+  });
+  const latestTzAudit = (await api("/api/audit?limit=10")).body.find((a: any) => a.action === "settings.timezone.update");
+  assert.deepEqual(JSON.parse(latestTzAudit.detail_json), { timezone: null });
+
+  const reset = await settingsApi("/api/settings/timezone", {
+    method: "PUT",
+    body: JSON.stringify({ timezone: null }),
+  });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(reset.body.timezone, {
+    effective: null,
+    configured: "auto",
+    source: "unset",
+    env_value: null,
+  });
+
+  // 6. Short-lived server with POSIX TZ=":Asia/Tokyo" verifies env fallback, "auto" override, and reset
+  const tzPort = 8904;
+  const tzBase = `http://localhost:${tzPort}`;
+  const tzAdmin = "sk_tz_env_admin_token";
+  const tzDir = mkdtempSync(join(tmpdir(), "sp-tz-"));
+  const tzServer = spawn(process.execPath, ["dist/server.js"], {
+    env: {
+      ...process.env,
+      PORT: String(tzPort),
+      DB_PATH: join(tzDir, "tz.db"),
+      ADMIN_TOKEN: tzAdmin,
+      TZ: ":Asia/Tokyo",
+    },
+    stdio: "ignore",
+  });
+  const tzApi = async (path: string, opts: any = {}) => {
+    const res = await fetch(tzBase + path, {
+      ...opts,
+      headers: { "content-type": "application/json", authorization: `Bearer ${tzAdmin}`, ...(opts.headers ?? {}) },
+    });
+    return { status: res.status, body: JSON.parse(await res.text()) };
+  };
+  try {
+    await waitFor(`${tzBase}/healthz`);
+    assert.deepEqual((await tzApi("/api/settings")).body.timezone, {
+      effective: "Asia/Tokyo",
+      configured: "Asia/Tokyo",
+      source: "env",
+      env_value: "Asia/Tokyo",
+    });
+    assert.equal((await tzApi("/api/me")).body.timezone, "Asia/Tokyo");
+
+    // Settings "auto" overrides TZ env
+    const overrideAuto = await tzApi("/api/settings/timezone", {
+      method: "PUT",
+      body: JSON.stringify({ timezone: "auto" }),
+    });
+    assert.equal(overrideAuto.status, 200);
+    assert.deepEqual(overrideAuto.body.timezone, {
+      effective: null,
+      configured: "auto",
+      source: "settings",
+      env_value: "Asia/Tokyo",
+    });
+    assert.equal((await tzApi("/api/me")).body.timezone, null);
+
+    // Clearing DB setting (null) resets back to TZ env
+    const resetEnv = await tzApi("/api/settings/timezone", {
+      method: "PUT",
+      body: JSON.stringify({ timezone: null }),
+    });
+    assert.equal(resetEnv.status, 200);
+    assert.deepEqual(resetEnv.body.timezone, {
+      effective: "Asia/Tokyo",
+      configured: "Asia/Tokyo",
+      source: "env",
+      env_value: "Asia/Tokyo",
+    });
+    assert.equal((await tzApi("/api/me")).body.timezone, "Asia/Tokyo");
+  } finally {
+    tzServer.kill();
+    rmSync(tzDir, { recursive: true, force: true });
+  }
+
+  // 7. Short-lived server with invalid TZ env falls back gracefully to auto (unset)
+  const badTzPort = 8905;
+  const badTzBase = `http://localhost:${badTzPort}`;
+  const badTzAdmin = "sk_tz_bad_admin_token";
+  const badTzDir = mkdtempSync(join(tmpdir(), "sp-badtz-"));
+  const badTzServer = spawn(process.execPath, ["dist/server.js"], {
+    env: {
+      ...process.env,
+      PORT: String(badTzPort),
+      DB_PATH: join(badTzDir, "badtz.db"),
+      ADMIN_TOKEN: badTzAdmin,
+      TZ: "Invalid/Zone",
+    },
+    stdio: "ignore",
+  });
+  try {
+    await waitFor(`${badTzBase}/healthz`);
+    const res = await fetch(`${badTzBase}/api/settings`, {
+      headers: { authorization: `Bearer ${badTzAdmin}` },
+    });
+    const body = await res.json();
+    assert.deepEqual(body.timezone, {
+      effective: null,
+      configured: "auto",
+      source: "unset",
+      env_value: null,
+    });
+  } finally {
+    badTzServer.kill();
+    rmSync(badTzDir, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,6 @@
 // Skills Hub admin SPA — no build step, hash routing.
 import { renderMarkdown, splitFrontmatter, wireMarkdownInteractions, copyToClipboard, scrollToMarkdownSlug } from "./markdown.js";
+import { formatTime, formatTimeTooltip, formatTzLabel, formatTzOffset, browserTimeZone, listTimeZones } from "./time.js";
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -50,6 +51,9 @@ let providersCache = null;
 
 function isAdmin() { return currentUser?.role === "admin"; }
 function isEditorOrAdmin() { return currentUser?.role === "admin" || currentUser?.role === "editor"; }
+function activeTz() { return currentUser?.timezone ?? null; }
+const fmtTime = (v, style = "full") => formatTime(v, activeTz(), style);
+const fmtTip = (v) => formatTimeTooltip(v, activeTz());
 function safeNextUrl() {
   const n = new URLSearchParams(location.search).get("next");
   if (n && n.startsWith("/") && !n.startsWith("//") && !n.includes("\\")) return n;
@@ -657,7 +661,7 @@ async function viewDashboard(app) {
       el("div", { class: "page-head" }, el("h1", {}, "Overview"), el("span", { class: "count" }, "the catalog at a glance")),
       el("div", { class: "grid-stats" }, cards),
       el("div", { class: isAdmin() ? "split" : "" },
-        ...(isAdmin() ? [el("div", { class: "panel" }, el("h2", {}, "Recent activity"),
+        ...(isAdmin() ? [el("div", { class: "panel" }, el("h2", {}, "Recent activity ", el("span", { class: "muted", style: "font-weight:400;font-size:0.75rem" }, `(${formatTzOffset(activeTz())})`)),
           audit.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "Nothing recorded yet"), "Actions appear here as you publish, assign and approve.") :
           tableWrap(el("table", { class: "ledger compact tbl-activity" },
             el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", { class: "hide-sm" }, "Actor"), el("th", { class: "right" }, "When"))),
@@ -667,7 +671,7 @@ async function viewDashboard(app) {
                 el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
                 el("td", { class: "mono cell-trunc", title: a.action }, a.action),
                 el("td", { class: "muted hide-sm cell-trunc", title: actor }, actor),
-                el("td", { class: "num right cell-trunc", title: a.ts }, (a.ts || "").slice(5, 16)));
+                el("td", { class: "num right cell-trunc", title: fmtTip(a.ts) }, fmtTime(a.ts, "short")));
             })))))] : []),
         el("div", { class: "panel" }, el("h2", {}, "Most loaded skills"),
           usage.length === 0 ? el("div", { class: "empty" }, el("strong", {}, "No agent reads yet"), "Connect a client token over MCP and the skills it loads show up here.") :
@@ -845,7 +849,7 @@ async function viewSkills(app) {
             el("td", { class: "tags-cell hide-md" }, tagChips(s.tags || [], 2)),
             el("td", { class: "num col-ver hide-sm cell-trunc", title: s.current_semver || "" }, s.current_semver || "—"),
             el("td", { class: "col-status" }, pill(s.status)),
-            el("td", { class: "num col-upd right hide-sm" }, s.updated_at?.slice(0, 10) || ""),
+            el("td", { class: "num col-upd right hide-sm", title: s.updated_at ? fmtTip(s.updated_at) : "" }, s.updated_at ? fmtTime(s.updated_at, "date") : ""),
             canEdit ? el("td", { class: "col-act" }, del) : null));
         }
       }
@@ -978,7 +982,7 @@ async function viewSkillDetail(app, name) {
     }
     const draft = s.current ? loadDraft(name, s.current_version_id) : null;
     if (draft) {
-      const when = draft.savedAt ? new Date(draft.savedAt).toLocaleString() : "earlier";
+      const when = draft.savedAt ? fmtTime(draft.savedAt, "full") : "earlier";
       nodes.push(el("div", { class: "draft-banner", role: "status" },
         el("span", {}, `Unpublished draft from ${when} — ${draftFilesChanged(draft)} file change${draftFilesChanged(draft) === 1 ? "" : "s"} staged in this browser.`),
         el("div", { class: "actions" },
@@ -1020,8 +1024,8 @@ async function viewSkillDetail(app, name) {
     }
     kvRows.push(
       el("dt", {}, "Current version"), el("dd", {}, s.current_semver || "—"),
-      el("dt", {}, "Created"), el("dd", {}, s.created_at),
-      el("dt", {}, "Updated"), el("dd", {}, s.updated_at),
+      el("dt", {}, "Created"), el("dd", { title: fmtTip(s.created_at) }, fmtTime(s.created_at, "full")),
+      el("dt", {}, "Updated"), el("dd", { title: fmtTip(s.updated_at) }, fmtTime(s.updated_at, "full")),
     );
     app.replaceChildren(
       ...nodes,
@@ -1409,7 +1413,7 @@ async function viewTokens(app) {
         const r = await api("/api/tokens", { method: "POST", body: JSON.stringify({ name: name.value.trim(), scopes, ...(expires_in_days ? { expires_in_days } : {}) }) });
         created.replaceChildren(el("div", { class: "notice" },
           el("strong", {}, "Token created — copy it now, it is shown once."),
-          r.expires_at ? el("div", { class: "muted", style: "font-size:0.8125rem;margin-top:4px" }, `Expires: ${r.expires_at}`) : null,
+          r.expires_at ? el("div", { class: "muted", style: "font-size:0.8125rem;margin-top:4px", title: fmtTip(r.expires_at) }, `Expires: ${fmtTime(r.expires_at, "full")} (${formatTzOffset(activeTz(), r.expires_at)})`) : null,
           el("pre", { class: "code", style: "margin-top:8px" }, r.token),
           el("div", { class: "snippet", style: "margin-top:8px" },
             el("div", { class: "snippet-head" }, el("label", {}, "mcp.json — ready to paste"), copyBtn(mcpJson(r.token))),
@@ -1427,7 +1431,7 @@ async function viewTokens(app) {
       el("td", { class: "num col-prefix hide-sm cell-trunc" }, t.prefix + "…"),
       el("td", { class: "num col-scopes hide-md cell-trunc", title: t.scopes.join(" + ") }, t.scopes.join(" + ")),
       el("td", { class: "col-state" }, t.revoked_at ? el("span", { class: "pill deprecated" }, "revoked") : el("span", { class: "pill published" }, "active")),
-      el("td", { class: "num right col-when hide-sm cell-trunc", title: t.expires_at || t.last_used_at || "never" }, t.expires_at ? `exp ${t.expires_at.slice(0, 10)}` : (t.last_used_at ? t.last_used_at.slice(0, 16) : "never"))));
+      el("td", { class: "num right col-when hide-sm cell-trunc", title: t.expires_at ? `Expires: ${fmtTip(t.expires_at)}` : (t.last_used_at ? `Last used: ${fmtTip(t.last_used_at)}` : "never") }, t.expires_at ? `exp ${fmtTime(t.expires_at, "date")}` : (t.last_used_at ? fmtTime(t.last_used_at, "minute") : "never"))));
     const tableBody = el("tbody", {}, ...tokenRows(tokens));
 
     app.replaceChildren(
@@ -1872,7 +1876,7 @@ async function viewSources(app) {
         el("td", { class: "num hide-sm" },
           el("button", { class: "btn small", onclick: () => { sessionStorage.setItem("skills_filter_source", String(s.id)); go("skills"); } }, `${s.skill_count ?? 0}`)),
         el("td", { class: "num hide-md cell-trunc", title: policyText }, policyText),
-        el("td", { class: "num hide-md cell-trunc", title: statusText }, statusText),
+        el("td", { class: "num hide-md cell-trunc", title: s.last_run_at ? `${statusText} · ${fmtTip(s.last_run_at)}` : statusText }, statusText),
         el("td", { class: "right col-src-act" }, el("div", { class: "row-actions" },
           canSync ? el("button", { class: "btn small", title: "Check for upstream updates", onclick: () => checkUpdates(s) }, "Check") : null,
           canSync ? el("button", { class: "btn small", title: "Sync now", onclick: async () => {
@@ -2196,7 +2200,7 @@ async function viewAiJobs(app, aiReady) {
             el("td", { class: "idx" }, String(i + 1).padStart(2, "0")),
             el("td", { class: "mono cell-trunc", title: j.kind.replace(/_/g, " ") }, j.kind.replace(/_/g, " ")),
             el("td", {}, pill(j.status === "done" ? "published" : j.status === "error" ? "flag" : "pending")),
-            el("td", { class: "num right hide-sm cell-trunc", title: j.created_at }, j.created_at))))))),
+            el("td", { class: "num right hide-sm cell-trunc", title: fmtTip(j.created_at) }, fmtTime(j.created_at, "full")))))))),
       detail,
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
@@ -2320,7 +2324,7 @@ async function viewUsers(app) {
         el("td", { class: "hide-md" }, authBadges),
         el("td", { class: "tags-cell hide-lg" }, u.groups?.length ? tagChips(u.groups, 2) : el("span", { class: "muted" }, "—")),
         el("td", { class: "hide-sm" }, u.disabled_at ? el("span", { class: "pill deprecated" }, "disabled") : el("span", { class: "pill published" }, "active")),
-        el("td", { class: "num hide-lg cell-trunc", title: u.last_login_at || "never" }, u.last_login_at ? u.last_login_at.slice(0, 10) : "never"),
+        el("td", { class: "num hide-lg cell-trunc", title: u.last_login_at ? fmtTip(u.last_login_at) : "never" }, u.last_login_at ? fmtTime(u.last_login_at, "date") : "never"),
         el("td", { class: "right" }, el("div", { class: "row-actions" },
           el("button", { class: "btn small", onclick: revokeSess, title: "Sign out all sessions" }, "Revoke"),
           el("button", { class: "btn small", onclick: toggleDisabled }, u.disabled_at ? "Enable" : "Disable"),
@@ -2394,7 +2398,7 @@ async function viewAudit(app) {
   try {
     const rows = await api("/api/audit?limit=200");
     app.replaceChildren(
-      el("div", { class: "page-head" }, el("h1", {}, "Audit log"), el("span", { class: "count" }, `${rows.length} entries`)),
+      el("div", { class: "page-head" }, el("h1", {}, "Audit log"), el("span", { class: "count" }, `${rows.length} entries · ${formatTzLabel(activeTz())}`)),
       rows.length === 0 ? el("div", { class: "panel" }, el("div", { class: "empty" }, el("strong", {}, "The log is empty"), "Every publish, approval and assignment is recorded here.")) :
       el("div", { class: "table-wrap" }, el("table", { class: "ledger compact tbl-audit" },
         el("thead", {}, el("tr", {}, el("th", { class: "idx" }, ""), el("th", {}, "Action"), el("th", { class: "hide-sm" }, "Actor"), el("th", { class: "hide-md" }, "Detail"), el("th", { class: "right" }, "When"))),
@@ -2403,7 +2407,7 @@ async function viewAudit(app) {
           el("td", { class: "mono cell-trunc", title: a.action }, a.action),
           el("td", { class: "muted hide-sm cell-trunc", title: a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}` }, a.actor_label || `${a.actor_kind}${a.actor_id ? " #" + a.actor_id : ""}`),
           el("td", { class: "desc hide-md cell-trunc", title: a.detail_json }, a.detail_json),
-          el("td", { class: "num right cell-trunc", title: a.ts }, a.ts)))))),
+          el("td", { class: "num right cell-trunc", title: fmtTip(a.ts) }, fmtTime(a.ts, "full"))))))),
     );
   } catch (e) { app.replaceChildren(errorPanel(e)); }
 }
@@ -2502,6 +2506,49 @@ async function viewSettings(app) {
       } catch (e) { oidcResult.replaceChildren(errorPanel(e)); }
     };
 
+    // ---- Display / Time zone panel ----
+    const tz = s.timezone || { effective: null, configured: "auto", source: "unset", env_value: null };
+    if (currentUser && s.timezone) currentUser.timezone = s.timezone.effective;
+    const localTz = browserTimeZone();
+    const tzDefaultGroup = el("optgroup", { label: "Default" },
+      el("option", { value: "auto", selected: tz.configured === "auto" }, `Auto (browser local — ${localTz})`),
+      el("option", { value: "UTC", selected: tz.configured === "UTC" }, "UTC"),
+    );
+    const tzAllGroup = el("optgroup", { label: "All time zones" },
+      ...listTimeZones(tz.effective)
+        .filter((z) => z !== "UTC")
+        .map((z) => el("option", { value: z, selected: tz.configured === z }, z)),
+    );
+    const tzSel = el("select", { "aria-label": "Display time zone" }, tzDefaultGroup, tzAllGroup);
+    const tzPreview = el("div", { class: "muted mono", style: "font-size:0.8125rem;margin-top:8px" });
+    const updateTzPreview = () => {
+      const sel = tzSel.value;
+      const now = new Date();
+      const target = sel === "auto" ? null : sel;
+      tzPreview.textContent = `Preview: ${formatTime(now, target, "full")} · ${formatTzLabel(target, now)}`;
+    };
+    tzSel.addEventListener("change", updateTzPreview);
+    updateTzPreview();
+    const tzSrcTag = (src) => src === "unset"
+      ? el("span", { class: "pill draft" }, "auto")
+      : srcTag(src);
+    const saveTz = async () => {
+      try {
+        const r = await api("/api/settings/timezone", { method: "PUT", body: JSON.stringify({ timezone: tzSel.value }) });
+        if (currentUser) currentUser.timezone = r.timezone.effective;
+        toast("Time zone saved — live immediately");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+    const resetTz = async () => {
+      try {
+        const r = await api("/api/settings/timezone", { method: "PUT", body: JSON.stringify({ timezone: null }) });
+        if (currentUser) currentUser.timezone = r.timezone.effective;
+        toast("Time zone reset to TZ env");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+
     // ---- admin token panel ----
     const rotResult = el("div");
     const rotate = async () => {
@@ -2520,6 +2567,19 @@ async function viewSettings(app) {
 
     app.replaceChildren(
       el("div", { class: "page-head" }, el("h1", {}, "Settings"), el("span", { class: "count" }, "changes apply immediately — no restart")),
+      el("div", { class: "panel" },
+        el("h2", {}, "Display / Time zone"),
+        el("p", { class: "muted", style: "margin-top:0" },
+          "Controls how timestamps are displayed across the UI (Audit log, Recent activity, Skills, Tokens, AI jobs, Users). Values remain stored in UTC.",
+          tz.env_value ? ` Default from TZ env: ${tz.env_value}.` : " Leave on Auto to use each browser's local time zone."),
+        el("div", { class: "form-row" },
+          el("div", { style: "max-width:420px" }, el("label", {}, "Time zone ", tzSrcTag(tz.source)), tzSel)),
+        tzPreview,
+        el("div", { class: "checkline", style: "gap:8px;margin-top:12px" },
+          el("button", { class: "btn primary", onclick: saveTz }, "Save"),
+          tz.source === "settings" && tz.env_value
+            ? el("button", { class: "btn", onclick: resetTz }, "Reset to env")
+            : null)),
       el("div", { class: "panel" },
         el("h2", {}, "SSO / OIDC (Pocket ID)"),
         el("p", { class: "muted", style: "margin-top:0" },

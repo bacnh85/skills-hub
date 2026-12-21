@@ -12,6 +12,7 @@ const Env = z.object({
   BASE_URL: z.string().default(""),
   PUBLIC_BASE_URL: z.string().default(""),
   TRUST_PROXY: boolEnv("false"),
+  TZ: z.string().default(""),
   ALLOW_LOCAL_INGEST: boolEnv("false"),
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(24 * 365).default(168),
   LOCAL_AUTH_ENABLED: boolEnv("true"),
@@ -138,6 +139,110 @@ export function oidcConfig() {
       first_user_admin: firstUserAdminRaw !== undefined ? "settings" : !config.OIDC_FIRST_USER_ADMIN ? "env" : "unset",
       public_base_url: publicBaseRaw !== undefined ? "settings" : config.PUBLIC_BASE_URL ? "env" : "unset",
     },
+  };
+}
+
+const MODERN_IANA_ALIASES: Record<string, string> = {
+  "asia/ho_chi_minh": "Asia/Ho_Chi_Minh",
+  "asia/kolkata": "Asia/Kolkata",
+  "europe/kyiv": "Europe/Kyiv",
+  "asia/yangon": "Asia/Yangon",
+  "america/nuuk": "America/Nuuk",
+  "asia/kathmandu": "Asia/Kathmandu",
+  "america/indiana/indianapolis": "America/Indiana/Indianapolis",
+  "atlantic/faroe": "Atlantic/Faroe",
+  "pacific/kanton": "Pacific/Kanton",
+};
+
+let canonicalTzMap: Map<string, string> | null = null;
+function getCanonicalTzMap(): Map<string, string> {
+  if (canonicalTzMap) return canonicalTzMap;
+  const map = new Map<string, string>();
+  try {
+    if (typeof Intl.supportedValuesOf === "function") {
+      for (const z of Intl.supportedValuesOf("timeZone")) {
+        map.set(z.toLowerCase(), z);
+      }
+    }
+  } catch {
+    // ignore if unsupported
+  }
+  for (const [k, v] of Object.entries(MODERN_IANA_ALIASES)) {
+    map.set(k, v);
+  }
+  canonicalTzMap = map;
+  return map;
+}
+
+export function normalizeTimeZone(tz: string, opts?: { allowPosixColon?: boolean }): string | null {
+  let clean = tz.trim();
+  if (opts?.allowPosixColon && clean.startsWith(":")) {
+    clean = clean.slice(1).trim();
+  }
+  if (!clean || clean.length > 100) return null;
+  let resolved: string;
+  try {
+    resolved = new Intl.DateTimeFormat("en-US", { timeZone: clean }).resolvedOptions().timeZone;
+  } catch {
+    return null;
+  }
+  if (resolved === "UTC") return "UTC";
+  const mapped = getCanonicalTzMap().get(clean.toLowerCase());
+  if (mapped) return mapped;
+  if (resolved.toLowerCase() === clean.toLowerCase()) return resolved;
+  return clean;
+}
+
+export function isValidTimeZone(tz: string): boolean {
+  return normalizeTimeZone(tz) !== null;
+}
+
+let warnedInvalidTz = false;
+export function timezoneConfig() {
+  const dbRaw = getSetting("timezone")?.trim();
+  const envRaw = config.TZ.trim();
+  const envValid = envRaw ? normalizeTimeZone(envRaw, { allowPosixColon: true }) : null;
+  if (envRaw && !envValid && !warnedInvalidTz) {
+    warnedInvalidTz = true;
+    console.warn(`Invalid TZ env value "${envRaw}" ignored; falling back to auto (browser local).`);
+  }
+
+  let effective: string | null;
+  let configured: string;
+  let source: "settings" | "env" | "unset";
+
+  if (dbRaw !== undefined && dbRaw !== "") {
+    if (dbRaw.toLowerCase() === "auto") {
+      effective = null;
+      configured = "auto";
+      source = "settings";
+    } else {
+      const dbValid = normalizeTimeZone(dbRaw);
+      if (dbValid) {
+        effective = dbValid;
+        configured = dbValid;
+        source = "settings";
+      } else {
+        effective = envValid;
+        configured = envValid ?? "auto";
+        source = envValid ? "env" : "unset";
+      }
+    }
+  } else if (envValid) {
+    effective = envValid;
+    configured = envValid;
+    source = "env";
+  } else {
+    effective = null;
+    configured = "auto";
+    source = "unset";
+  }
+
+  return {
+    effective,
+    configured,
+    source,
+    env_value: envValid,
   };
 }
 

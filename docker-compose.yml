@@ -11,6 +11,7 @@ services:
       - PORT=8787
       # - PUBLIC_BASE_URL=https://skills.example.com
       # - TRUST_PROXY=true
+      # - TZ=UTC
       # - ADMIN_TOKEN=sk_your_fixed_token      # break-glass / CI token (otherwise generated on first boot)
       # - ADMIN_EMAIL=admin@example.com
       # - ADMIN_PASSWORD=change-me-at-least-8-chars

@@ -11,7 +11,7 @@ import {
   computeVersionContentHash,
 } from "../skills/service.ts";
 import { deleteSkills, undoDelete, normalizeTag, mergeSkillTags } from "../skills/manage.ts";
-import { config, getSetting, setSetting, aiConfig, oidcConfig, effectiveBaseUrl } from "../config.ts";
+import { config, getSetting, setSetting, aiConfig, oidcConfig, effectiveBaseUrl, timezoneConfig, normalizeTimeZone } from "../config.ts";
 import { testOidcDiscovery } from "../oidc.ts";
 import { applyGroupDefaultsToToken } from "./auth.ts";
 
@@ -690,7 +690,37 @@ export function registerAdminRoutes(app: FastifyInstance) {
         admin_token_source: config.ADMIN_TOKEN ? "env" : "db",
         local_auth_enabled: config.LOCAL_AUTH_ENABLED,
         allow_local_ingest: config.ALLOW_LOCAL_INGEST,
+        timezone: timezoneConfig(),
       };
+    });
+
+    scope.put("/api/settings/timezone", async (req, reply) => {
+      const p = z
+        .object({
+          timezone: z.string().trim().max(100).nullable(),
+        })
+        .safeParse((req as any).body ?? {});
+      if (!p.success) {
+        return reply.code(400).send({ error: p.error.issues[0]?.message ?? "invalid body" });
+      }
+      const raw = p.data.timezone;
+      let auditVal: string | null;
+      if (raw === null || raw === "") {
+        setSetting("timezone", null);
+        auditVal = null;
+      } else if (raw.toLowerCase() === "auto") {
+        setSetting("timezone", "auto");
+        auditVal = "auto";
+      } else {
+        const normalized = normalizeTimeZone(raw);
+        if (!normalized) {
+          return reply.code(400).send({ error: `Invalid IANA time zone: ${raw.slice(0, 64)}` });
+        }
+        setSetting("timezone", normalized);
+        auditVal = normalized;
+      }
+      auditActor(actorOf(req), "settings.timezone.update", { timezone: auditVal });
+      return { ok: true, timezone: timezoneConfig() };
     });
 
     scope.put("/api/settings/ai", async (req) => {

@@ -173,6 +173,7 @@ and applies to both chat and batch jobs.
 | `DB_PATH` | `./data/portal.db` | SQLite file (the whole registry) |
 | `PUBLIC_BASE_URL` | inferred | canonical external URL (required behind TLS proxy for OIDC callbacks) |
 | `TRUST_PROXY` | `false` | honor `x-forwarded-proto` / `x-forwarded-host` from reverse proxy |
+| `TZ` | browser local | display time zone for logs and UI (IANA name, e.g. `Europe/Berlin`, `Asia/Tokyo`, or `UTC`); also editable under Settings |
 | `ADMIN_TOKEN` | generated | break-glass / CI admin token; otherwise printed once at first boot |
 | `LOCAL_AUTH_ENABLED` | `true` | enable email/password login and first-boot setup |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | — | optional non-interactive bootstrap for the first local admin user |
@@ -194,10 +195,10 @@ and applies to both chat and batch jobs.
 | `AI_THINKING_LEVEL` | `medium` | `low` \| `medium` \| `high` — sent to the endpoint as `reasoning_effort` unless medium |
 | `GITHUB_TOKEN` | — | raises GitHub API limits and enables private repos |
 
-The AI and SSO/OIDC settings can also be edited (and live-tested) in the UI under
-**Settings** — values saved there override the env vars without a restart. The
-break-glass admin token can be rotated from the same page unless it was fixed via
-`ADMIN_TOKEN`.
+The Display / Time zone, AI, and SSO/OIDC settings can also be edited (and AI/OIDC
+live-tested) in the UI under **Settings** — values saved there override the env vars
+without a restart. The break-glass admin token can be rotated from the same page
+unless it was fixed via `ADMIN_TOKEN`.
 
 ## Multi-user & Pocket ID SSO
 
