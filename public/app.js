@@ -1,4 +1,5 @@
 // Skills Hub admin SPA — no build step, hash routing.
+import { renderMarkdown, splitFrontmatter, wireMarkdownInteractions, copyToClipboard, scrollToMarkdownSlug } from "./markdown.js";
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -14,10 +15,34 @@ const el = (tag, attrs = {}, ...kids) => {
   }
   return n;
 };
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const mcpJson = (tok) => JSON.stringify({ mcpServers: { "skills-hub": { url: `${location.origin}/mcp`, headers: { Authorization: `Bearer ${tok}` } } } }, null, 2);
-const copyBtn = (text) => el("button", { class: "btn small", onclick: () => { navigator.clipboard.writeText(text); toast("Copied"); } }, "Copy");
+const copyBtn = (text) => el("button", {
+  class: "btn small",
+  onclick: () => copyToClipboard(text).then(() => toast("Copied"), () => toast("Copy failed", true)),
+}, "Copy");
 const tableWrap = (tbl) => el("div", { class: "table-wrap" }, tbl);
+const dirOf = (path) => {
+  const s = String(path ?? "");
+  const i = s.lastIndexOf("/");
+  return i === -1 ? "" : s.slice(0, i);
+};
+function segToggle(activeMode, onChange) {
+  let current = activeMode;
+  const buttons = ["rendered", "raw"].map((mode) =>
+    el("button", {
+      type: "button",
+      "data-mode": mode,
+      "aria-pressed": current === mode ? "true" : "false",
+      onclick: () => {
+        if (current === mode) return;
+        current = mode;
+        for (const b of buttons) b.setAttribute("aria-pressed", b.dataset.mode === mode ? "true" : "false");
+        onChange(mode);
+      },
+    }, mode === "rendered" ? "Rendered" : "Raw"),
+  );
+  return el("div", { class: "seg-toggle", role: "group", "aria-label": "View mode" }, ...buttons);
+}
 
 // Session-based auth (HttpOnly cookie); no bearer token stored in localStorage.
 let currentUser = null; // { kind, id, email, display_name, role, groups, has_password }
@@ -37,6 +62,8 @@ function setTheme(t) {
   document.documentElement.dataset.theme = t;
   localStorage.setItem("sp_theme", t);
   themeBtn.textContent = t === "dark" ? "☀️" : "🌙";
+  const cmTheme = t === "dark" ? "ledger-dark" : "ledger";
+  document.querySelectorAll(".CodeMirror").forEach((node) => node.CodeMirror?.setOption("theme", cmTheme));
 }
 themeBtn.addEventListener("click", () =>
   setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
@@ -1014,20 +1041,21 @@ async function viewSkillDetail(app, name) {
       ),
     );
     if (s.current) {
-      const parts = [el("h2", {}, "Instructions"), el("pre", { class: "code instructions-pre" }, s.current.body)];
-      if (s.current.files?.length) {
-        parts.push(el("h3", {}, "Bundled files"));
-        parts.push(tableWrap(el("table", { class: "ledger compact tbl-files" },
+      const files = s.current.files || [];
+      const metaParts = [];
+      if (files.length) {
+        metaParts.push(el("h2", {}, "Bundled files"));
+        metaParts.push(tableWrap(el("table", { class: "ledger compact tbl-files" },
           el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", { class: "right" }, "Size"), el("th", { class: "right hide-sm" }, "SHA-256"))),
-          el("tbody", {}, ...s.current.files.map((f) =>
-            el("tr", { class: "row", tabindex: "0", onclick: () => openFileViewer(name, s.current_version_id, f), onkeydown: (e) => { if (e.key === "Enter") openFileViewer(name, s.current_version_id, f); } },
+          el("tbody", {}, ...files.map((f) =>
+            el("tr", { class: "row", tabindex: "0", onclick: () => openFileViewer(name, s.current_version_id, f, files), onkeydown: (e) => { if (e.key === "Enter") openFileViewer(name, s.current_version_id, f, files); } },
               el("td", { class: "name cell-trunc", title: f.path }, f.path),
               el("td", { class: "num right" }, f.size + " B"),
               el("td", { class: "num right hide-sm cell-trunc", title: f.sha256 }, f.sha256.slice(0, 12) + "…")))))));
       }
       if (s.current.lint_report?.length) {
-        parts.push(el("h3", {}, "Lint report"));
-        parts.push(tableWrap(el("table", { class: "ledger compact tbl-lint" },
+        metaParts.push(el(metaParts.length ? "h3" : "h2", {}, "Lint report"));
+        metaParts.push(tableWrap(el("table", { class: "ledger compact tbl-lint" },
           el("thead", {}, el("tr", {}, el("th", {}, "Level"), el("th", {}, "Field"), el("th", {}, "Message"))),
           el("tbody", {}, ...s.current.lint_report.map((d) =>
             el("tr", {},
@@ -1035,40 +1063,224 @@ async function viewSkillDetail(app, name) {
               el("td", { class: "name cell-trunc", title: d.field || "" }, d.field || "—"),
               el("td", { class: "wrap-cell" }, d.message)))))));
       }
-      app.append(el("div", { class: "panel" }, ...parts));
+      if (metaParts.length) {
+        app.append(el("div", { class: "panel" }, ...metaParts));
+      }
+
+      const mdHost = el("div", { class: "md-host" });
+      let instructionsPanel = null;
+      const onOpenSkillDoc = (targetSlug) => {
+        if (targetSlug && scrollToMarkdownSlug(mdHost, targetSlug)) return;
+        const reduce = matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        instructionsPanel?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+      };
+      const drawInstructions = (mode) => {
+        if (mode === "raw") {
+          mdHost.replaceChildren(el("pre", { class: "code instructions-pre" }, s.current.body));
+          return;
+        }
+        if (!String(s.current.body || "").trim()) {
+          mdHost.replaceChildren(el("div", { class: "empty" }, "No instructions."));
+          return;
+        }
+        const mdEl = el("div", {
+          class: "md md-doc",
+          html: renderMarkdown(s.current.body, {
+            bundledFiles: files.map((f) => f.path),
+            baseDir: "",
+          }),
+        });
+        wireMarkdownInteractions(mdEl, {
+          onOpenFile: (path, targetSlug) => {
+            const target = files.find((f) => f.path === path);
+            if (target) openFileViewer(name, s.current_version_id, target, files, { targetSlug, onOpenSkillDoc });
+          },
+          onCopy: () => toast("Copied"),
+          onCopyError: () => toast("Copy failed", true),
+        });
+        mdHost.replaceChildren(mdEl);
+      };
+      drawInstructions("rendered");
+      instructionsPanel = el("div", { class: "panel" },
+        el("div", { class: "md-panel-head" },
+          el("h2", {}, "Instructions"),
+          el("div", { class: "md-panel-actions" },
+            segToggle("rendered", drawInstructions),
+            copyBtn(s.current.body))),
+        mdHost);
+      app.append(instructionsPanel);
     }
   } catch (e) { app.replaceChildren(errorPanel(e), el("button", { class: "btn", onclick: () => go("skills") }, "Back")); }
 }
 
 // view one bundled file (read-only, from the current version)
-async function openFileViewer(name, versionId, f) {
+let fileViewerReqId = 0;
+async function openFileViewer(name, versionId, f, allFiles = [], opts = {}) {
+  const reqId = ++fileViewerReqId;
+  const opener = opts.opener ?? document.activeElement;
   let data;
   try { data = await api(`/api/skills/${encodeURIComponent(name)}/versions/${versionId}/files/${f.path.split("/").map(encodeURIComponent).join("/")}`); }
-  catch (e) { toast(e.message, true); return; }
-  const close = () => backdrop.remove();
-  const body = el("pre", { class: "code", style: "margin:0;max-height:60vh;overflow:auto" }, data.content);
-  const backdrop = el("div", { class: "backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
+  catch (e) {
+    if (reqId === fileViewerReqId) toast(e.message, true);
+    return;
+  }
+  if (reqId !== fileViewerReqId) return;
+
+  // Close the previous file modal only after the next file finishes loading (no flicker or lost modal on error).
+  if (opts.replaceBackdrop) {
+    opts.replaceBackdrop._cleanup?.();
+  } else {
+    document.querySelectorAll(".backdrop.file-viewer-backdrop").forEach((b) => b._cleanup?.());
+  }
+
+  let closed = false;
+  const onKey = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  };
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKey);
+    backdrop.remove();
+  };
+  const close = () => {
+    cleanup();
+    if (opener && typeof opener.focus === "function" && document.body.contains(opener)) {
+      opener.focus();
+    }
+  };
+
+  const sizeLabel = `${data.size ?? f.size ?? 0} B`;
+  const closeBtn = el("button", { class: "btn small", onclick: close }, "Close");
+  const isMd = /\.md$/i.test(f.path);
+
+  if (!isMd) {
+    const body = el("pre", { class: "code", style: "margin:0;max-height:60vh;overflow:auto" }, data.content);
+    var backdrop = el("div", { class: "backdrop file-viewer-backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
+      el("div", { class: "modal modal-wide", role: "dialog", "aria-modal": "true", "aria-label": f.path },
+        el("div", { class: "modal-head" },
+          el("h2", { class: "mono", style: "margin:0;font-size:var(--fs-md)" }, f.path),
+          el("span", { class: "muted num" }, sizeLabel),
+          closeBtn),
+        body));
+    backdrop._cleanup = cleanup;
+    document.addEventListener("keydown", onKey);
+    document.body.append(backdrop);
+    closeBtn.focus();
+    // read-only CodeMirror: same highlight + line numbers as the editor
+    loadCodeMirror().then((CM) => {
+      if (!CM || !document.body.contains(backdrop)) return;
+      const host = el("div");
+      body.replaceWith(host);
+      CM(host, {
+        value: data.content,
+        mode: modeForPath(f.path),
+        theme: document.documentElement.dataset.theme === "dark" ? "ledger-dark" : "ledger",
+        lineNumbers: true,
+        lineWrapping: true,
+        readOnly: true,
+      });
+    });
+    return;
+  }
+
+  const { frontmatter, body: mdBody } = splitFrontmatter(data.content);
+  const renderedKids = [];
+  if (frontmatter?.length) {
+    renderedKids.push(el("dl", { class: "kv md-frontmatter" },
+      ...frontmatter.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
+  }
+  const mdEl = el("div", {
+    class: "md md-doc",
+    html: renderMarkdown(mdBody, {
+      bundledFiles: [...allFiles.map((x) => x.path), "SKILL.md"],
+      baseDir: dirOf(f.path),
+    }),
+  });
+  wireMarkdownInteractions(mdEl, {
+    onOpenFile: (path, targetSlug) => {
+      if (path === "SKILL.md") {
+        close();
+        opts.onOpenSkillDoc?.(targetSlug);
+        return;
+      }
+      const target = allFiles.find((x) => x.path === path);
+      if (target) {
+        openFileViewer(name, versionId, target, allFiles, {
+          targetSlug,
+          replaceBackdrop: backdrop,
+          opener,
+          onOpenSkillDoc: opts.onOpenSkillDoc,
+        });
+      }
+    },
+    onCopy: () => toast("Copied"),
+    onCopyError: () => toast("Copy failed", true),
+  });
+  renderedKids.push(mdEl);
+  const renderedView = el("div", { class: "modal-md-body" }, ...renderedKids);
+
+  let rawView = null;
+  let cmInstance = null;
+  let cmLoading = false;
+  const host = el("div", {}, renderedView);
+  const ensureRawView = () => {
+    if (!rawView) {
+      const pre = el("pre", { class: "code", style: "margin:0;max-height:60vh;overflow:auto" }, data.content);
+      rawView = el("div", {}, pre);
+    }
+    if (!cmInstance && !cmLoading) {
+      cmLoading = true;
+      loadCodeMirror().then((CM) => {
+        cmLoading = false;
+        if (!CM || !document.body.contains(backdrop)) return;
+        const cmHost = el("div");
+        rawView.replaceChildren(cmHost);
+        cmInstance = CM(cmHost, {
+          value: data.content,
+          mode: modeForPath(f.path),
+          theme: document.documentElement.dataset.theme === "dark" ? "ledger-dark" : "ledger",
+          lineNumbers: true,
+          lineWrapping: true,
+          readOnly: true,
+        });
+        if (host.contains(rawView)) {
+          requestAnimationFrame(() => cmInstance.refresh());
+        }
+      });
+    }
+    return rawView;
+  };
+
+  const drawMode = (mode) => {
+    if (mode === "raw") {
+      host.replaceChildren(ensureRawView());
+      requestAnimationFrame(() => cmInstance?.refresh());
+    } else {
+      host.replaceChildren(renderedView);
+    }
+  };
+
+  var backdrop = el("div", { class: "backdrop file-viewer-backdrop", onclick: (e) => { if (e.target === backdrop) close(); } },
     el("div", { class: "modal modal-wide", role: "dialog", "aria-modal": "true", "aria-label": f.path },
       el("div", { class: "modal-head" },
         el("h2", { class: "mono", style: "margin:0;font-size:var(--fs-md)" }, f.path),
-        el("span", { class: "muted num" }, `${f.size} B`),
-        el("button", { class: "btn small", onclick: close }, "Close")),
-      body));
+        el("span", { class: "muted num" }, sizeLabel),
+        el("div", { class: "md-panel-actions" },
+          segToggle("rendered", drawMode),
+          copyBtn(data.content),
+          closeBtn)),
+      host));
+  backdrop._cleanup = cleanup;
+  document.addEventListener("keydown", onKey);
   document.body.append(backdrop);
-  // read-only CodeMirror: same highlight + line numbers as the editor
-  loadCodeMirror().then((CM) => {
-    if (!CM || !document.body.contains(backdrop)) return;
-    const host = el("div");
-    body.replaceWith(host);
-    CM(host, {
-      value: data.content,
-      mode: modeForPath(f.path),
-      theme: document.documentElement.dataset.theme === "dark" ? "ledger-dark" : "ledger",
-      lineNumbers: true,
-      lineWrapping: true,
-      readOnly: true,
-    });
-  });
+  closeBtn.focus();
+  if (opts.targetSlug) {
+    requestAnimationFrame(() => scrollToMarkdownSlug(mdEl, opts.targetSlug));
+  }
 }
 
 // ---------- pending ----------
@@ -1728,31 +1940,6 @@ function renderSecurityNote() {
 
 // ---------- AI desk: assistant chat (server-side sessions) + advisory jobs ----------
 
-// minimal markdown for assistant replies — escape-first, line-based; nothing else
-function mdLite(src) {
-  const out = [];
-  const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  let list = false, pre = false;
-  for (const raw of String(src ?? "").split("\n")) {
-    if (/^\s*```/.test(raw)) {
-      if (pre) { out.push("</pre>"); pre = false; }
-      else { if (list) { out.push("</ul>"); list = false; } out.push('<pre class="code">'); pre = true; }
-      continue;
-    }
-    if (pre) { out.push(esc(raw) + "\n"); continue; }
-    const li = raw.match(/^\s*[-*]\s+(.*)/);
-    if (li) { if (!list) { out.push("<ul>"); list = true; } out.push(`<li>${inline(li[1])}</li>`); continue; }
-    if (list) { out.push("</ul>"); list = false; }
-    if (!raw.trim()) continue;
-    const h = raw.match(/^#{2,4}\s+(.*)/);
-    if (h) { out.push(`<h4>${inline(h[1])}</h4>`); continue; }
-    out.push(`<p>${inline(raw.trim())}</p>`);
-  }
-  if (list) out.push("</ul>");
-  if (pre) out.push("</pre>");
-  return out.join("");
-}
-
 function proposalSummary(p) {
   if (p.action === "set_category") return `File ${p.skill} under ${p.category}${p.create ? " (new category)" : ""}`;
   if (p.action === "set_status") return `Set ${p.skill} → ${p.status}`;
@@ -1887,9 +2074,21 @@ function buildChatPanel(panel, aiReady) {
       } }, "Thoughts ▸");
       kids.push(tog, block);
     }
-    // proposal fences render as rows below, so strip them from the prose
-    const stripped = String(m.content ?? "").replace(/```(?:json)?[\s\S]*?```/g, "").trim();
-    kids.push(el("div", { class: "msg-body md", html: mdLite(stripped) }));
+    // only strip the last proposal JSON fence when proposals are present (matches parseProposals in src/ai/chat.ts)
+    let prose = String(m.content ?? "");
+    if (m.proposals?.length) {
+      const matches = [...prose.matchAll(/```(?:json)?\s*[\s\S]*?```/g)];
+      const last = matches.at(-1);
+      if (last && last.index != null) {
+        prose = prose.slice(0, last.index) + prose.slice(last.index + last[0].length);
+      }
+    }
+    const msgBodyEl = el("div", { class: "msg-body md", html: renderMarkdown(prose.trim()) });
+    wireMarkdownInteractions(msgBodyEl, {
+      onCopy: () => toast("Copied"),
+      onCopyError: () => toast("Copy failed", true),
+    });
+    kids.push(msgBodyEl);
     if (m.proposals?.length) kids.push(renderProposals(m, m.proposals));
     return el("div", { class: "msg ai" }, ...kids);
   }
