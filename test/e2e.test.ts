@@ -490,13 +490,16 @@ test("6b. AI chat: sessions persist, proposals parse, thinking level reaches the
   assert.equal(detail.body.messages[1].proposals.length, 1);
   assert.equal(detail.body.messages[1].proposals[0].applied, false);
 
-  // mark a proposal applied -> survives reload
-  await api(`/api/ai/chat/messages/${chatAssistantId}/proposals`, {
-    method: "PUT",
-    body: JSON.stringify({ proposals: [{ action: "set_category", skill: "good-skill", category: "dev", applied: true }] }),
+  // apply the proposal server-side -> persists applied: true and mutates the catalog
+  const appliedProp = await api(`/api/ai/chat/messages/${chatAssistantId}/proposals/apply`, {
+    method: "POST",
+    body: JSON.stringify({ index: 0 }),
   });
+  assert.equal(appliedProp.status, 200);
+  assert.equal(appliedProp.body.proposals[0].applied, true);
   const detail2 = await api(`/api/ai/chat/sessions/${CHAT_SESSION_A}`);
   assert.equal(detail2.body.messages[1].proposals[0].applied, true);
+  assert.equal((await api("/api/skills/good-skill")).body.category, "dev");
 
   // second session; list orders most recent first
   await api("/api/ai/chat", { method: "POST", body: JSON.stringify({ session_id: CHAT_SESSION_B, message: "other thread" }) });
@@ -669,7 +672,7 @@ test("10. revoked token: detail still loads, purge deletes it, purge of active i
   const purge = await api(`/api/tokens/${id}/purge`, { method: "DELETE", body: "{}" });
   assert.equal(purge.status, 200);
   assert.equal((await api(`/api/tokens/${id}/preview`)).status, 404, "purged token is gone");
-  assert.equal((await api(`/api/tokens/${id}/assignments`)).status, 200, "empty list, not 404");
+  assert.equal((await api(`/api/tokens/${id}/assignments`)).status, 404, "purged token is gone");
   assert.equal((await api("/api/tokens")).body.some((t: any) => t.id === id), false);
 });
 

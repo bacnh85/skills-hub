@@ -3,8 +3,6 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-export let db: DatabaseSync;
-
 export function sha256(s: string | Buffer): string {
   return createHash("sha256").update(s).digest("hex");
 }
@@ -263,16 +261,17 @@ function loadMigrations(d: DatabaseSync) {
   }
 }
 
-export function initDb(path: string) {
-  if (db) return;
+export function openDatabase(path: string): DatabaseSync {
   if (path !== ":memory:") mkdirSync(dirname(resolve(path)), { recursive: true });
-  db = new DatabaseSync(path);
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA foreign_keys = ON"); // skill delete must cascade to collection_items/skill_tags
-  loadMigrations(db);
+  const d = new DatabaseSync(path);
+  if (path !== ":memory:") d.exec("PRAGMA journal_mode = WAL");
+  d.exec("PRAGMA foreign_keys = ON"); // skill delete must cascade to collection_items/skill_tags
+  loadMigrations(d);
+  return d;
 }
 
 export function audit(
+  db: DatabaseSync,
   actor_kind: "admin" | "user" | "token" | "system",
   actor_id: number | null,
   action: string,
@@ -283,11 +282,48 @@ export function audit(
   ).run(actor_kind, actor_id, action, JSON.stringify(detail));
 }
 
-export function usageRow(tokenId: number | null, tool: string, skill?: string, version?: string) {
+export function usageRow(db: DatabaseSync, tokenId: number | null, tool: string, skill?: string, version?: string) {
   db.prepare("INSERT INTO usage (token_id, tool, skill_name, skill_version) VALUES (?,?,?,?)").run(
     tokenId,
     tool,
     skill ?? null,
     version ?? null,
   );
+}
+
+const txDepth = new WeakMap<DatabaseSync, number>();
+let savepointSeq = 0;
+
+/**
+ * Runs `fn` inside a SQLite transaction (`BEGIN IMMEDIATE` at depth 0,
+ * `SAVEPOINT` when nested) so multi-module operations stay atomic.
+ */
+export function withTransaction<T>(
+  db: DatabaseSync,
+  fn: () => T,
+  shouldCommit: (result: T) => boolean = () => true,
+): T {
+  const depth = txDepth.get(db) ?? 0;
+  const sp = depth > 0 ? `sp_${++savepointSeq}` : null;
+  if (sp) db.exec(`SAVEPOINT ${sp}`);
+  else db.exec("BEGIN IMMEDIATE");
+  txDepth.set(db, depth + 1);
+  try {
+    const res = fn();
+    if (shouldCommit(res)) {
+      if (sp) db.exec(`RELEASE SAVEPOINT ${sp}`);
+      else db.exec("COMMIT");
+    } else {
+      if (sp) db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+      else db.exec("ROLLBACK");
+    }
+    return res;
+  } catch (e) {
+    if (sp) db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+    else db.exec("ROLLBACK");
+    throw e;
+  } finally {
+    if (depth === 0) txDepth.delete(db);
+    else txDepth.set(db, depth);
+  }
 }

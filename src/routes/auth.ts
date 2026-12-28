@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { db, audit, hashPassword, verifyPassword, genToken, sha256 } from "../db.ts";
-import { config, oidcConfig, effectiveBaseUrl, timezoneConfig } from "../config.ts";
+import { hashPassword, verifyPassword, sha256 } from "../db.ts";
+import type { HubContext } from "../hub.ts";
+import { accessErrorHttpStatus } from "../access.ts";
 import {
   createSession,
   deleteSession,
@@ -10,11 +11,11 @@ import {
   setSessionCookie,
   clearSessionCookie,
   resolveActor,
-  requireHuman,
+  requireRole,
+  actorOf,
   isHuman,
   isEditorOrAdmin,
   csrfCheck,
-  type Actor,
 } from "../auth.ts";
 import {
   genOidcParams,
@@ -33,49 +34,35 @@ function safeRelativeRedirect(target: string | undefined, fallback = "/ui/index.
   return fallback;
 }
 
-export function applyGroupDefaultsToToken(tokenId: number, groups: string[]) {
-  if (!groups.length) return;
-  const lowered = groups.map((g) => g.trim().toLowerCase()).filter(Boolean);
-  if (!lowered.length) return;
-  const placeholders = lowered.map(() => "?").join(",");
-  const rows = db
-    .prepare(`SELECT kind, target_id, pin FROM group_assignments WHERE LOWER(group_name) IN (${placeholders})`)
-    .all(...lowered) as { kind: string; target_id: number; pin: string }[];
-  const stmt = db.prepare(
-    `INSERT OR IGNORE INTO assignments (token_id, kind, target_id, pin) VALUES (?, ?, ?, ?)`,
-  );
-  for (const r of rows) {
-    stmt.run(tokenId, r.kind, r.target_id, r.pin);
-  }
-}
-
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-export function registerAuthRoutes(app: FastifyInstance) {
+export function registerAuthRoutes(app: FastifyInstance, ctx: HubContext) {
+  const requireHuman = requireRole(ctx, "human");
+
   // Public discovery endpoint for login UI
   app.get("/auth/providers", async (req) => {
-    const userCount = (db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
-    const oidc = oidcConfig();
+    const userCount = (ctx.db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
+    const oidc = ctx.settings.oidc();
     const oidcReady = oidc.enabled && Boolean(oidc.issuer) && Boolean(oidc.client_id);
     return {
       setup_required: userCount === 0,
-      local_auth_enabled: config.LOCAL_AUTH_ENABLED,
+      local_auth_enabled: ctx.env.LOCAL_AUTH_ENABLED,
       oidc: {
         enabled: oidcReady,
         display_name: oidc.display_name,
       },
-      public_base_url: effectiveBaseUrl(req),
+      public_base_url: ctx.settings.effectiveBaseUrl(req),
     };
   });
 
   // First-boot admin user creation (only when users table is empty)
   app.post("/auth/setup", async (req, reply) => {
-    if (!config.LOCAL_AUTH_ENABLED) {
+    if (!ctx.env.LOCAL_AUTH_ENABLED) {
       return reply.code(403).send({ error: "local auth is disabled" });
     }
-    const count = (db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
+    const count = (ctx.db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
     if (count > 0) {
       return reply.code(409).send({ error: "setup already completed" });
     }
@@ -88,15 +75,15 @@ export function registerAuthRoutes(app: FastifyInstance) {
       .safeParse(req.body);
     if (!p.success) return reply.code(400).send({ error: p.error.issues[0]?.message ?? "invalid input" });
     const email = p.data.email.trim().toLowerCase();
-    const r = db
+    const r = ctx.db
       .prepare(
         "INSERT INTO users (email, display_name, role, password_hash, last_login_at) VALUES (?, ?, 'admin', ?, datetime('now'))",
       )
       .run(email, p.data.display_name.trim(), hashPassword(p.data.password));
     const userId = Number(r.lastInsertRowid);
-    const session = createSession({ userId }, "local", req);
-    setSessionCookie(reply, session, req);
-    audit("user", userId, "user.bootstrap", { email });
+    const session = createSession(ctx, { userId }, "local", req);
+    setSessionCookie(ctx, reply, session, req);
+    ctx.audit("user", userId, "user.bootstrap", { email });
     reply.code(201);
     return {
       kind: "user",
@@ -106,13 +93,13 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: "admin",
       groups: [],
       has_password: true,
-      timezone: timezoneConfig().effective,
+      timezone: ctx.settings.timezone().effective,
     };
   });
 
   // Local email/password login
   app.post("/auth/login", async (req, reply) => {
-    if (!config.LOCAL_AUTH_ENABLED) {
+    if (!ctx.env.LOCAL_AUTH_ENABLED) {
       return reply.code(403).send({ error: "local auth is disabled" });
     }
     const p = z
@@ -123,24 +110,24 @@ export function registerAuthRoutes(app: FastifyInstance) {
       .safeParse(req.body);
     if (!p.success) return reply.code(400).send({ error: "email and password are required" });
     const email = p.data.email.trim().toLowerCase();
-    const user = db.prepare("SELECT * FROM users WHERE LOWER(email) = ?").get(email) as any;
+    const user = ctx.db.prepare("SELECT * FROM users WHERE LOWER(email) = ?").get(email) as any;
     if (!user || !verifyPassword(p.data.password, user.password_hash)) {
-      audit("system", null, "auth.login.local_failed", { email });
+      ctx.audit("system", null, "auth.login.local_failed", { email });
       return reply.code(401).send({ error: "invalid email or password" });
     }
     if (user.disabled_at) {
       return reply.code(403).send({ error: "account is disabled" });
     }
-    db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
-    const session = createSession({ userId: user.id }, "local", req);
-    setSessionCookie(reply, session, req);
+    ctx.db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
+    const session = createSession(ctx, { userId: user.id }, "local", req);
+    setSessionCookie(ctx, reply, session, req);
     let groups: string[] = [];
     try {
       groups = JSON.parse(user.groups_json ?? "[]");
     } catch {
       groups = [];
     }
-    audit("user", user.id, "auth.login.local", { email: user.email });
+    ctx.audit("user", user.id, "auth.login.local", { email: user.email });
     return {
       kind: "user",
       id: user.id,
@@ -149,7 +136,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: user.role,
       groups,
       has_password: true,
-      timezone: timezoneConfig().effective,
+      timezone: ctx.settings.timezone().effective,
     };
   });
 
@@ -157,26 +144,26 @@ export function registerAuthRoutes(app: FastifyInstance) {
   app.post("/auth/admin-token", async (req, reply) => {
     const p = z.object({ token: z.string().min(1) }).safeParse(req.body);
     if (!p.success) return reply.code(400).send({ error: "token required" });
-    const admin = db.prepare("SELECT id, name FROM admins WHERE token_hash = ?").get(sha256(p.data.token.trim())) as
+    const admin = ctx.db.prepare("SELECT id, name FROM admins WHERE token_hash = ?").get(sha256(p.data.token.trim())) as
       | { id: number; name: string }
       | undefined;
     if (!admin) return reply.code(401).send({ error: "invalid admin token" });
-    const session = createSession({ adminId: admin.id }, "admin_token", req);
-    setSessionCookie(reply, session, req);
-    audit("admin", admin.id, "auth.login.admin_token", {});
-    return { kind: "admin", id: admin.id, name: admin.name, display_name: admin.name, role: "admin", groups: [], timezone: timezoneConfig().effective };
+    const session = createSession(ctx, { adminId: admin.id }, "admin_token", req);
+    setSessionCookie(ctx, reply, session, req);
+    ctx.audit("admin", admin.id, "auth.login.admin_token", {});
+    return { kind: "admin", id: admin.id, name: admin.name, display_name: admin.name, role: "admin", groups: [], timezone: ctx.settings.timezone().effective };
   });
 
   // Logout (works even if session already expired)
   app.post("/auth/logout", async (req, reply) => {
     const cookie = getSessionCookie(req);
-    deleteSession(cookie);
-    clearSessionCookie(reply, req);
+    deleteSession(ctx, cookie);
+    clearSessionCookie(ctx, reply, req);
     let endSessionUrl: string | null = null;
-    const oidc = oidcConfig();
+    const oidc = ctx.settings.oidc();
     if (oidc.enabled && oidc.issuer) {
       try {
-        const doc = await fetchDiscovery(oidc.issuer);
+        const doc = await fetchDiscovery(ctx, oidc.issuer);
         if (doc.end_session_endpoint) {
           endSessionUrl = doc.end_session_endpoint;
         }
@@ -191,18 +178,18 @@ export function registerAuthRoutes(app: FastifyInstance) {
   app.get("/auth/oidc/login", async (req, reply) => {
     const q = (req.query as Record<string, string>) ?? {};
     const redirectTo = safeRelativeRedirect(q.redirect_to ?? q.next, "/ui/index.html");
-    const oidc = oidcConfig();
+    const oidc = ctx.settings.oidc();
     if (!oidc.enabled || !oidc.issuer || !oidc.client_id) {
       return reply.redirect(`/ui/index.html?auth_error=${encodeURIComponent("SSO is not configured")}`);
     }
     try {
-      db.prepare("DELETE FROM oidc_states WHERE created_at < datetime('now', '-15 minutes')").run();
+      ctx.db.prepare("DELETE FROM oidc_states WHERE created_at < datetime('now', '-15 minutes')").run();
       const { state, nonce, codeVerifier } = genOidcParams();
-      db.prepare(
+      ctx.db.prepare(
         "INSERT INTO oidc_states (state, nonce, code_verifier, redirect_to) VALUES (?, ?, ?, ?)",
       ).run(state, nonce, codeVerifier, redirectTo);
-      const callbackUrl = `${effectiveBaseUrl(req)}/auth/oidc/callback`;
-      const authUrl = await buildAuthorizationUrl(callbackUrl, state, nonce, codeVerifier);
+      const callbackUrl = `${ctx.settings.effectiveBaseUrl(req)}/auth/oidc/callback`;
+      const authUrl = await buildAuthorizationUrl(ctx, callbackUrl, state, nonce, codeVerifier);
       return reply.redirect(authUrl);
     } catch (e: any) {
       return reply.redirect(`/ui/index.html?auth_error=${encodeURIComponent(e?.message ?? "SSO login failed")}`);
@@ -219,22 +206,22 @@ export function registerAuthRoutes(app: FastifyInstance) {
     if (!q.code || !q.state) {
       return reply.redirect(`/ui/index.html?auth_error=${encodeURIComponent("Missing code or state from SSO provider")}`);
     }
-    const row = db
+    const row = ctx.db
       .prepare("SELECT * FROM oidc_states WHERE state = ? AND created_at >= datetime('now', '-15 minutes')")
       .get(q.state) as { state: string; nonce: string; code_verifier: string; redirect_to: string | null } | undefined;
     if (!row) {
       return reply.redirect(`/ui/index.html?auth_error=${encodeURIComponent("Invalid or expired SSO state — please try again")}`);
     }
     // one-time consume
-    db.prepare("DELETE FROM oidc_states WHERE state = ?").run(row.state);
+    ctx.db.prepare("DELETE FROM oidc_states WHERE state = ?").run(row.state);
 
     try {
-      const callbackUrl = `${effectiveBaseUrl(req)}/auth/oidc/callback`;
-      const profile = await exchangeCodeAndGetProfile(q.code, callbackUrl, row.code_verifier, row.nonce);
-      const user = upsertOidcUser(profile);
-      const session = createSession({ userId: user.id }, "oidc", req);
-      setSessionCookie(reply, session, req);
-      audit("user", user.id, "auth.login.oidc", {
+      const callbackUrl = `${ctx.settings.effectiveBaseUrl(req)}/auth/oidc/callback`;
+      const profile = await exchangeCodeAndGetProfile(ctx, q.code, callbackUrl, row.code_verifier, row.nonce);
+      const user = upsertOidcUser(ctx, profile);
+      const session = createSession(ctx, { userId: user.id }, "oidc", req);
+      setSessionCookie(ctx, reply, session, req);
+      ctx.audit("user", user.id, "auth.login.oidc", {
         email: user.email,
         role: user.role,
         groups: user.groups,
@@ -244,7 +231,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
       return reply.redirect(safeRelativeRedirect(row.redirect_to ?? undefined, "/ui/index.html"));
     } catch (e: any) {
       const msg = e instanceof AuthError ? e.message : (e?.message ?? "SSO authentication failed");
-      audit("system", null, "auth.login.oidc_failed", { error: msg.slice(0, 200) });
+      ctx.audit("system", null, "auth.login.oidc_failed", { error: msg.slice(0, 200) });
       return reply.redirect(`/ui/index.html?auth_error=${encodeURIComponent(msg.slice(0, 200))}`);
     }
   });
@@ -261,11 +248,11 @@ export function registerAuthRoutes(app: FastifyInstance) {
       return reply.code(400).send({ error: "invalid CLI login parameters (port 1024-65535 and state required)" });
     }
 
-    const actor = resolveActor(req, { allowQueryToken: false });
+    const actor = resolveActor(ctx, req, { allowQueryToken: false });
     if (!actor || !isHuman(actor)) {
       const resume = `/auth/cli/start?port=${port}&state=${encodeURIComponent(state)}&name=${encodeURIComponent(name)}&write=${wantWrite ? "1" : "0"}`;
-      const oidc = oidcConfig();
-      if (oidc.enabled && oidc.issuer && oidc.client_id && !config.LOCAL_AUTH_ENABLED) {
+      const oidc = ctx.settings.oidc();
+      if (oidc.enabled && oidc.issuer && oidc.client_id && !ctx.env.LOCAL_AUTH_ENABLED) {
         return reply.redirect(`/auth/oidc/login?redirect_to=${encodeURIComponent(resume)}`);
       }
       return reply.redirect(`/ui/index.html?next=${encodeURIComponent(resume)}`);
@@ -320,11 +307,11 @@ export function registerAuthRoutes(app: FastifyInstance) {
 
   // CLI loopback login approve — mints a personal ct_… token and redirects to localhost callback
   app.post("/auth/cli/approve", async (req, reply) => {
-    const actor = resolveActor(req, { allowQueryToken: false });
+    const actor = resolveActor(ctx, req, { allowQueryToken: false });
     if (!actor || !isHuman(actor)) {
       return reply.code(401).send({ error: "unauthorized" });
     }
-    if (!csrfCheck(req, reply, actor)) return;
+    if (!csrfCheck(ctx, req, reply, actor)) return;
 
     const raw = (req.body ?? {}) as Record<string, unknown>;
     const port = Number(raw.port);
@@ -340,18 +327,13 @@ export function registerAuthRoutes(app: FastifyInstance) {
       return reply.code(403).send({ error: "viewer role cannot mint skills:write tokens" });
     }
 
-    const scopes = wantWrite ? ["skills:read", "skills:write"] : ["skills:read"];
-    const token = genToken("ct");
-    const ownerUserId = actor.kind === "user" ? actor.id : null;
-    const r = db
-      .prepare("INSERT INTO tokens (name, token_hash, prefix, scopes_json, owner_user_id) VALUES (?, ?, ?, ?, ?)")
-      .run(name, sha256(token), token.slice(0, 8), JSON.stringify(scopes), ownerUserId);
-    const tokenId = Number(r.lastInsertRowid);
-    if (actor.kind === "user" && actor.groups.length > 0) {
-      applyGroupDefaultsToToken(tokenId, actor.groups);
+    const scopes: ("skills:read" | "skills:write")[] = wantWrite ? ["skills:read", "skills:write"] : ["skills:read"];
+    const minted = ctx.access.for(actor).mintToken({ name, scopes, auditAction: "token.create.cli" });
+    if (!minted.ok) {
+      return reply.code(accessErrorHttpStatus(minted.error.code)).send({ error: minted.error.message });
     }
+    const { id: tokenId, token } = minted.value;
     const emailLabel = actor.kind === "user" ? actor.email : actor.name;
-    audit(actor.kind, actor.id, "token.create.cli", { name, scopes, token_id: tokenId });
 
     const callbackUrl = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(token)}&state=${encodeURIComponent(state)}&email=${encodeURIComponent(emailLabel)}`;
     if (respondJson) {
@@ -362,7 +344,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
 
   // Current authenticated user/admin
   app.get("/api/me", { preHandler: requireHuman }, async (req) => {
-    const actor = (req as any).actor as Actor;
+    const actor = actorOf(req);
     if (actor.kind === "user") {
       return {
         kind: "user",
@@ -372,7 +354,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         role: actor.role,
         groups: actor.groups,
         has_password: actor.has_password,
-        timezone: timezoneConfig().effective,
+        timezone: ctx.settings.timezone().effective,
       };
     }
     return {
@@ -383,13 +365,13 @@ export function registerAuthRoutes(app: FastifyInstance) {
       role: "admin",
       groups: [],
       has_password: false,
-      timezone: timezoneConfig().effective,
+      timezone: ctx.settings.timezone().effective,
     };
   });
 
   // Change own password (for local accounts)
   app.put("/api/me/password", { preHandler: requireHuman }, async (req, reply) => {
-    const actor = (req as any).actor as Actor;
+    const actor = actorOf(req);
     if (actor.kind !== "user") {
       return reply.code(400).send({ error: "break-glass admin tokens do not have a password; rotate the token in Settings" });
     }
@@ -401,16 +383,16 @@ export function registerAuthRoutes(app: FastifyInstance) {
       })
       .safeParse(req.body);
     if (!p.success) return reply.code(400).send({ error: p.error.issues[0]?.message ?? "invalid input" });
-    const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(actor.id) as { password_hash: string | null } | undefined;
+    const row = ctx.db.prepare("SELECT password_hash FROM users WHERE id = ?").get(actor.id) as { password_hash: string | null } | undefined;
     if (!row) return reply.code(404).send({ error: "user not found" });
     if (row.password_hash && !verifyPassword(p.data.current_password ?? "", row.password_hash)) {
       return reply.code(401).send({ error: "current password is incorrect" });
     }
-    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(p.data.new_password), actor.id);
+    ctx.db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(p.data.new_password), actor.id);
     if (p.data.revoke_other_sessions) {
-      deleteUserSessions(actor.id, getSessionCookie(req));
+      deleteUserSessions(ctx, actor.id, getSessionCookie(req));
     }
-    audit("user", actor.id, "user.password.change", {});
+    ctx.audit("user", actor.id, "user.password.change", {});
     return { ok: true };
   });
 }

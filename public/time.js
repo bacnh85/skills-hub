@@ -110,9 +110,12 @@ function getOffsetFormatter(tz) {
   );
 }
 
-export function normalizeTimeZone(tz) {
+export function normalizeTimeZone(tz, opts) {
   if (typeof tz !== "string") return null;
-  const clean = tz.trim();
+  let clean = tz.trim();
+  if (opts?.allowPosixColon && clean.startsWith(":")) {
+    clean = clean.slice(1).trim();
+  }
   if (!clean || clean.length > 100) return null;
   let resolved;
   try {

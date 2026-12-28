@@ -1,10 +1,12 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { db, hashPassword } from "../db.ts";
-import { requireAdmin, deleteUserSessions, auditActor, type Actor } from "../auth.ts";
+import { hashPassword } from "../db.ts";
+import { requireRole, actorOf, deleteUserSessions, auditActor } from "../auth.ts";
+import { accessErrorHttpStatus, type AccessError } from "../access.ts";
+import type { HubContext } from "../hub.ts";
 
-function actorOf(req: any): Actor {
-  return req.actor as Actor;
+function sendAccessError(reply: any, error: AccessError) {
+  return reply.code(accessErrorHttpStatus(error.code)).send({ error: error.message });
 }
 
 function serializeUser(r: any) {
@@ -29,26 +31,26 @@ function serializeUser(r: any) {
   };
 }
 
-function activeAdminCount(excludeId?: number): number {
+function activeAdminCount(ctx: HubContext, excludeId?: number): number {
   if (excludeId !== undefined) {
     return (
-      db
+      ctx.db
         .prepare("SELECT COUNT(*) n FROM users WHERE role = 'admin' AND disabled_at IS NULL AND id != ?")
         .get(excludeId) as { n: number }
     ).n;
   }
   return (
-    db.prepare("SELECT COUNT(*) n FROM users WHERE role = 'admin' AND disabled_at IS NULL").get() as { n: number }
+    ctx.db.prepare("SELECT COUNT(*) n FROM users WHERE role = 'admin' AND disabled_at IS NULL").get() as { n: number }
   ).n;
 }
 
-export function registerUserRoutes(app: FastifyInstance) {
+export function registerUserRoutes(app: FastifyInstance, ctx: HubContext) {
   app.register(async (scope) => {
-    scope.addHook("preHandler", requireAdmin);
+    scope.addHook("preHandler", requireRole(ctx, "admin"));
 
     // ---------- users ----------
     scope.get("/api/users", async () => {
-      const rows = db.prepare("SELECT * FROM users ORDER BY created_at ASC, id ASC").all() as any[];
+      const rows = ctx.db.prepare("SELECT * FROM users ORDER BY created_at ASC, id ASC").all() as any[];
       return rows.map(serializeUser);
     });
 
@@ -65,12 +67,12 @@ export function registerUserRoutes(app: FastifyInstance) {
       const email = p.data.email.trim().toLowerCase();
       const pwHash = p.data.password ? hashPassword(p.data.password) : null;
       try {
-        const r = db
+        const r = ctx.db
           .prepare("INSERT INTO users (email, display_name, role, password_hash) VALUES (?, ?, ?, ?)")
           .run(email, p.data.display_name.trim(), p.data.role, pwHash);
         const id = Number(r.lastInsertRowid);
-        auditActor(actorOf(req), "user.create", { user_id: id, email, role: p.data.role, has_password: Boolean(pwHash) });
-        const row = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+        auditActor(ctx, actorOf(req), "user.create", { user_id: id, email, role: p.data.role, has_password: Boolean(pwHash) });
+        const row = ctx.db.prepare("SELECT * FROM users WHERE id = ?").get(id);
         reply.code(201);
         return serializeUser(row);
       } catch (e: any) {
@@ -93,14 +95,14 @@ export function registerUserRoutes(app: FastifyInstance) {
         .safeParse(req.body);
       if (!p.success) return reply.code(400).send({ error: p.error.issues[0]?.message ?? "invalid input" });
 
-      const user = db.prepare("SELECT * FROM users WHERE id = ?").get(id) as any;
+      const user = ctx.db.prepare("SELECT * FROM users WHERE id = ?").get(id) as any;
       if (!user) return reply.code(404).send({ error: "user not found" });
 
       const willDemote = p.data.role !== undefined && p.data.role !== "admin" && user.role === "admin";
       const willDisable = p.data.disabled === true && !user.disabled_at;
       if ((willDemote || willDisable) && user.role === "admin" && !user.disabled_at) {
-        const hasOtherAdmins = activeAdminCount(id) > 0;
-        const hasBreakGlass = (db.prepare("SELECT COUNT(*) n FROM admins").get() as { n: number }).n > 0;
+        const hasOtherAdmins = activeAdminCount(ctx, id) > 0;
+        const hasBreakGlass = (ctx.db.prepare("SELECT COUNT(*) n FROM admins").get() as { n: number }).n > 0;
         if (!hasOtherAdmins && !hasBreakGlass) {
           return reply.code(409).send({ error: "cannot demote or disable the last active admin" });
         }
@@ -110,41 +112,41 @@ export function registerUserRoutes(app: FastifyInstance) {
       }
 
       if (p.data.display_name !== undefined) {
-        db.prepare("UPDATE users SET display_name = ? WHERE id = ?").run(p.data.display_name.trim(), id);
+        ctx.db.prepare("UPDATE users SET display_name = ? WHERE id = ?").run(p.data.display_name.trim(), id);
       }
       if (p.data.role !== undefined) {
-        db.prepare("UPDATE users SET role = ? WHERE id = ?").run(p.data.role, id);
+        ctx.db.prepare("UPDATE users SET role = ? WHERE id = ?").run(p.data.role, id);
       }
       if (p.data.disabled !== undefined) {
         if (p.data.disabled) {
-          db.prepare("UPDATE users SET disabled_at = datetime('now') WHERE id = ?").run(id);
-          deleteUserSessions(id);
+          ctx.db.prepare("UPDATE users SET disabled_at = datetime('now') WHERE id = ?").run(id);
+          deleteUserSessions(ctx, id);
         } else {
-          db.prepare("UPDATE users SET disabled_at = NULL WHERE id = ?").run(id);
+          ctx.db.prepare("UPDATE users SET disabled_at = NULL WHERE id = ?").run(id);
         }
       }
       if (p.data.password !== undefined) {
         const pwHash = p.data.password ? hashPassword(p.data.password) : null;
-        db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(pwHash, id);
+        ctx.db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(pwHash, id);
       }
 
-      auditActor(actorOf(req), "user.update", {
+      auditActor(ctx, actorOf(req), "user.update", {
         user_id: id,
         email: user.email,
         role: p.data.role,
         disabled: p.data.disabled,
         password_reset: p.data.password !== undefined,
       });
-      const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      const updated = ctx.db.prepare("SELECT * FROM users WHERE id = ?").get(id);
       return serializeUser(updated);
     });
 
     scope.post("/api/users/:id/revoke-sessions", async (req, reply) => {
       const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
-      const user = db.prepare("SELECT id, email FROM users WHERE id = ?").get(id) as any;
+      const user = ctx.db.prepare("SELECT id, email FROM users WHERE id = ?").get(id) as any;
       if (!user) return reply.code(404).send({ error: "user not found" });
-      deleteUserSessions(id);
-      auditActor(actorOf(req), "user.sessions.revoke", { user_id: id, email: user.email });
+      deleteUserSessions(ctx, id);
+      auditActor(ctx, actorOf(req), "user.sessions.revoke", { user_id: id, email: user.email });
       return { ok: true };
     });
 
@@ -154,29 +156,21 @@ export function registerUserRoutes(app: FastifyInstance) {
       if (actor.kind === "user" && actor.id === id) {
         return reply.code(409).send({ error: "cannot delete your own account" });
       }
-      const user = db.prepare("SELECT * FROM users WHERE id = ?").get(id) as any;
+      const user = ctx.db.prepare("SELECT * FROM users WHERE id = ?").get(id) as any;
       if (!user) return reply.code(404).send({ error: "user not found" });
-      if (user.role === "admin" && !user.disabled_at && activeAdminCount(id) === 0) {
+      if (user.role === "admin" && !user.disabled_at && activeAdminCount(ctx, id) === 0) {
         return reply.code(409).send({ error: "cannot delete the last active admin user" });
       }
-      db.prepare("DELETE FROM users WHERE id = ?").run(id);
-      auditActor(actor, "user.delete", { user_id: id, email: user.email });
+      ctx.db.prepare("DELETE FROM users WHERE id = ?").run(id);
+      auditActor(ctx, actor, "user.delete", { user_id: id, email: user.email });
       return { ok: true };
     });
 
     // ---------- group default assignments (auto-applied to new tokens for SSO users) ----------
-    scope.get("/api/group-assignments", async () =>
-      db
-        .prepare(
-          `SELECT g.id, g.group_name, g.kind, g.target_id, g.pin,
-             CASE g.kind WHEN 'category' THEN (SELECT name FROM categories WHERE id = g.target_id)
-                         WHEN 'collection' THEN (SELECT name FROM collections WHERE id = g.target_id)
-                         ELSE (SELECT name FROM skills WHERE id = g.target_id) END AS target_name
-           FROM group_assignments g
-           ORDER BY g.group_name, g.kind, g.id`,
-        )
-        .all(),
-    );
+    scope.get("/api/group-assignments", async (req, reply) => {
+      const res = ctx.access.for(actorOf(req)).listGroupAssignments();
+      return res.ok ? res.value : sendAccessError(reply, res.error);
+    });
 
     scope.put("/api/group-assignments", async (req, reply) => {
       const p = z
@@ -187,32 +181,14 @@ export function registerUserRoutes(app: FastifyInstance) {
           pin: z.string().default("latest"),
         })
         .parse(req.body);
-      if (!["latest", ""].includes(p.pin) && !p.pin.startsWith("major:") && !p.pin.startsWith("exact:")) {
-        if (!/^\d+\.\d+\.\d+$/.test(p.pin)) {
-          return reply.code(400).send({ error: "pin must be latest | major:N | exact:X.Y.Z | X.Y.Z" });
-        }
-      }
-      const normPin =
-        p.pin.startsWith("exact:") || /^\d/.test(p.pin)
-          ? p.pin.startsWith("exact:")
-            ? p.pin
-            : `exact:${p.pin}`
-          : p.pin || "latest";
-      const gName = p.group_name.trim();
-      db.prepare(
-        `INSERT INTO group_assignments (group_name, kind, target_id, pin)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(group_name, kind, target_id) DO UPDATE SET pin = excluded.pin`,
-      ).run(gName, p.kind, p.target_id, normPin);
-      auditActor(actorOf(req), "group_assignment.set", { group_name: gName, kind: p.kind, target_id: p.target_id, pin: normPin });
-      return { ok: true };
+      const res = ctx.access.for(actorOf(req)).setGroupAssignment(p);
+      return res.ok ? { ok: true } : sendAccessError(reply, res.error);
     });
 
-    scope.delete("/api/group-assignments/:id", async (req) => {
+    scope.delete("/api/group-assignments/:id", async (req, reply) => {
       const { id } = z.object({ id: z.coerce.number() }).parse((req as any).params);
-      db.prepare("DELETE FROM group_assignments WHERE id = ?").run(id);
-      auditActor(actorOf(req), "group_assignment.delete", { id });
-      return { ok: true };
+      const res = ctx.access.for(actorOf(req)).deleteGroupAssignment(id);
+      return res.ok ? res.value : sendAccessError(reply, res.error);
     });
   });
 }

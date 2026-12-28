@@ -6,15 +6,23 @@ import { lookup } from "node:dns/promises";
 import * as tar from "tar";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
-import { extract } from "../zipstub.ts";
-import { config } from "../config.ts";
 
 export interface FetchedSource {
   dir: string; // temp dir containing skill folders
   cleanup: () => void;
   kind: string;
   commit?: string;
-  repoSubpath?: string;
+}
+
+export interface SourceFetcher {
+  fetch(parsed: ParsedSource): Promise<FetchedSource>;
+}
+
+export interface LiveSourceFetcherDeps {
+  allowLocalIngest: boolean;
+  githubToken?: string;
+  fetch?: typeof globalThis.fetch;
+  dnsLookup?: (host: string) => Promise<{ address: string }[]>;
 }
 
 export interface ParsedSource {
@@ -161,107 +169,113 @@ export function buildUpstreamUrl(parsed: ParsedSource, repoRelPath: string, comm
   return undefined;
 }
 
-export async function fetchSource(parsed: ParsedSource): Promise<FetchedSource> {
-  const dir = mkdtempSync(join(tmpdir(), "skills-ingest-"));
-  const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  try {
-    if (parsed.kind === "github") {
-      if (!parsed.owner || !parsed.repo || isBadPathSegment(parsed.owner) || isBadPathSegment(parsed.repo)) {
-        throw new Error("invalid GitHub repository identifier");
-      }
-      const ref = parsed.ref || "HEAD";
-      if (isBadPathSegment(ref)) throw new Error(`invalid GitHub ref '${ref}'`);
-      const res = await fetch(
-        `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tarball/${encodeURIComponent(ref)}`,
-        {
-          headers: process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {},
-          redirect: "follow",
-        },
-      );
-      if (!res.ok) throw new Error(`github tarball fetch failed: ${res.status} ${res.statusText}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 100 * 1024 * 1024) throw new Error("repo archive over 100 MiB");
-      await pipeline(Readable.from(buf), tar.x({ cwd: dir }));
-      // tarball extracts to <owner>-<repo>-<sha>/ — capture commit SHA before flattening
-      let commit: string | undefined;
-      const topEntries = readdirSync(dir);
-      if (topEntries.length === 1) {
-        const m = topEntries[0].match(/-([0-9a-f]{7,40})$/i);
-        if (m) commit = m[1];
-      }
-      const root = flatten(dir);
-      if (parsed.subpath) {
-        const sub = resolve(root, parsed.subpath);
-        const rootPrefix = resolve(root) + sep;
-        if (sub !== resolve(root) && !sub.startsWith(rootPrefix)) {
-          throw new Error(`invalid subpath '${parsed.subpath}'`);
-        }
-        if (!statSync(sub, { throwIfNoEntry: false })?.isDirectory()) {
-          throw new Error(`subpath '${parsed.subpath}' not found in repository`);
-        }
-        // Verify symlink targets cannot escape the extracted repo root.
-        const realRoot = realpathSync(root);
-        const realSub = realpathSync(sub);
-        if (realSub !== realRoot && !realSub.startsWith(realRoot + sep)) {
-          throw new Error(`subpath '${parsed.subpath}' escapes repository root`);
-        }
-        return { dir: realSub, cleanup, kind: "github", commit, repoSubpath: parsed.subpath };
-      }
-      return { dir: root, cleanup, kind: "github", commit, repoSubpath: parsed.subpath };
-    }
-    if (parsed.kind === "git") {
-      await assertSafeRemoteUrl(parsed.url);
-      const { simpleGit } = await import("simple-git");
-      const git = simpleGit();
-      await git.clone(parsed.url, dir, ["--depth", "1", "--single-branch"]);
-      let commit: string | undefined;
+export function createLiveSourceFetcher(deps: LiveSourceFetcherDeps): SourceFetcher {
+  const fetchFn = deps.fetch ?? globalThis.fetch;
+  const dnsLookup = deps.dnsLookup ?? ((host: string) => lookup(host, { all: true }));
+
+  return {
+    async fetch(parsed: ParsedSource): Promise<FetchedSource> {
+      const dir = mkdtempSync(join(tmpdir(), "skills-ingest-"));
+      const cleanup = () => rmSync(dir, { recursive: true, force: true });
       try {
-        commit = (await simpleGit(dir).revparse(["HEAD"])).trim() || undefined;
-      } catch {
-        commit = undefined;
+        if (parsed.kind === "github") {
+          if (!parsed.owner || !parsed.repo || isBadPathSegment(parsed.owner) || isBadPathSegment(parsed.repo)) {
+            throw new Error("invalid GitHub repository identifier");
+          }
+          const ref = parsed.ref || "HEAD";
+          if (isBadPathSegment(ref)) throw new Error(`invalid GitHub ref '${ref}'`);
+          const res = await fetchFn(
+            `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tarball/${encodeURIComponent(ref)}`,
+            {
+              headers: deps.githubToken ? { Authorization: `Bearer ${deps.githubToken}` } : {},
+              redirect: "follow",
+            },
+          );
+          if (!res.ok) throw new Error(`github tarball fetch failed: ${res.status} ${res.statusText}`);
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 100 * 1024 * 1024) throw new Error("repo archive over 100 MiB");
+          await pipeline(Readable.from(buf), tar.x({ cwd: dir }));
+          // tarball extracts to <owner>-<repo>-<sha>/ — capture commit SHA before flattening
+          let commit: string | undefined;
+          const topEntries = readdirSync(dir);
+          if (topEntries.length === 1) {
+            const m = topEntries[0].match(/-([0-9a-f]{7,40})$/i);
+            if (m) commit = m[1];
+          }
+          const root = flatten(dir);
+          if (parsed.subpath) {
+            const sub = resolve(root, parsed.subpath);
+            const rootPrefix = resolve(root) + sep;
+            if (sub !== resolve(root) && !sub.startsWith(rootPrefix)) {
+              throw new Error(`invalid subpath '${parsed.subpath}'`);
+            }
+            if (!statSync(sub, { throwIfNoEntry: false })?.isDirectory()) {
+              throw new Error(`subpath '${parsed.subpath}' not found in repository`);
+            }
+            // Verify symlink targets cannot escape the extracted repo root.
+            const realRoot = realpathSync(root);
+            const realSub = realpathSync(sub);
+            if (realSub !== realRoot && !realSub.startsWith(realRoot + sep)) {
+              throw new Error(`subpath '${parsed.subpath}' escapes repository root`);
+            }
+            return { dir: realSub, cleanup, kind: "github", commit };
+          }
+          return { dir: root, cleanup, kind: "github", commit };
+        }
+        if (parsed.kind === "git") {
+          await assertSafeRemoteUrl(parsed.url, dnsLookup);
+          const { simpleGit } = await import("simple-git");
+          const git = simpleGit();
+          await git.clone(parsed.url, dir, ["--depth", "1", "--single-branch"]);
+          let commit: string | undefined;
+          try {
+            commit = (await simpleGit(dir).revparse(["HEAD"])).trim() || undefined;
+          } catch {
+            commit = undefined;
+          }
+          return { dir, cleanup, kind: "git", commit };
+        }
+        if (parsed.kind === "direct") {
+          const res = await safeFetchWithRedirects(parsed.url, 5, fetchFn, dnsLookup);
+          if (!res.ok) throw new Error(`direct fetch failed: ${res.status}`);
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 10 * 1024 * 1024) throw new Error("download over 10 MiB cap");
+          if (parsed.url.toLowerCase().endsWith(".zip")) {
+            throw new Error("zip ingest is not enabled: use a .tgz URL or a git URL");
+          }
+          if (/\.t(ar\.)?gz$|\.tgz$/i.test(parsed.url)) {
+            await pipeline(Readable.from(buf), tar.x({ cwd: dir }));
+            return { dir: flatten(dir), cleanup, kind: "direct" };
+          }
+          // assume single SKILL.md
+          const { writeFileSync, mkdirSync } = await import("node:fs");
+          mkdirSync(join(dir, "imported"), { recursive: true });
+          writeFileSync(join(dir, "imported", "SKILL.md"), buf);
+          return { dir, cleanup, kind: "direct" };
+        }
+        // local
+        if (!deps.allowLocalIngest) {
+          throw new Error("local path import is disabled (set ALLOW_LOCAL_INGEST=true to enable)");
+        }
+        const { statSync: stat2, cpSync } = await import("node:fs");
+        if (!stat2(parsed.url).isDirectory()) throw new Error(`local path '${parsed.url}' is not a directory`);
+        let commit: string | undefined;
+        if (existsSync(join(parsed.url, ".git"))) {
+          try {
+            const { simpleGit } = await import("simple-git");
+            commit = (await simpleGit(parsed.url).revparse(["HEAD"])).trim() || undefined;
+          } catch {
+            commit = undefined;
+          }
+        }
+        cpSync(parsed.url, dir, { recursive: true });
+        return { dir, cleanup, kind: "local", commit };
+      } catch (e) {
+        cleanup();
+        throw e;
       }
-      return { dir, cleanup, kind: "git", commit };
-    }
-    if (parsed.kind === "direct") {
-      const res = await safeFetchWithRedirects(parsed.url, 5);
-      if (!res.ok) throw new Error(`direct fetch failed: ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 10 * 1024 * 1024) throw new Error("download over 10 MiB cap");
-      if (parsed.url.toLowerCase().endsWith(".zip")) {
-        await extract(buf, dir);
-        return { dir: flatten(dir), cleanup, kind: "direct" };
-      }
-      if (/\.t(ar\.)?gz$|\.tgz$/i.test(parsed.url)) {
-        await pipeline(Readable.from(buf), tar.x({ cwd: dir }));
-        return { dir: flatten(dir), cleanup, kind: "direct" };
-      }
-      // assume single SKILL.md
-      const { writeFileSync, mkdirSync } = await import("node:fs");
-      mkdirSync(join(dir, "imported"), { recursive: true });
-      writeFileSync(join(dir, "imported", "SKILL.md"), buf);
-      return { dir, cleanup, kind: "direct" };
-    }
-    // local
-    if (!config.ALLOW_LOCAL_INGEST) {
-      throw new Error("local path import is disabled (set ALLOW_LOCAL_INGEST=true to enable)");
-    }
-    const { statSync: stat2, cpSync } = await import("node:fs");
-    if (!stat2(parsed.url).isDirectory()) throw new Error(`local path '${parsed.url}' is not a directory`);
-    let commit: string | undefined;
-    if (existsSync(join(parsed.url, ".git"))) {
-      try {
-        const { simpleGit } = await import("simple-git");
-        commit = (await simpleGit(parsed.url).revparse(["HEAD"])).trim() || undefined;
-      } catch {
-        commit = undefined;
-      }
-    }
-    cpSync(parsed.url, dir, { recursive: true });
-    return { dir, cleanup, kind: "local", commit };
-  } catch (e) {
-    cleanup();
-    throw e;
-  }
+    },
+  };
 }
 
 function isBlockedIpv4(ip: string): boolean {
@@ -277,7 +291,7 @@ function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
-function isBlockedIp(rawIp: string): boolean {
+export function isBlockedIp(rawIp: string): boolean {
   const ip = rawIp.toLowerCase();
   const v = isIP(ip);
   if (v === 4) return isBlockedIpv4(ip);
@@ -295,7 +309,10 @@ function isBlockedIp(rawIp: string): boolean {
 }
 
 // Block loopback, private, link-local, and cloud metadata endpoints to prevent SSRF.
-async function assertSafeRemoteUrl(raw: string): Promise<void> {
+async function assertSafeRemoteUrl(
+  raw: string,
+  dnsLookup: (host: string) => Promise<{ address: string }[]>,
+): Promise<void> {
   let u: URL;
   try {
     u = new URL(raw);
@@ -322,7 +339,7 @@ async function assertSafeRemoteUrl(raw: string): Promise<void> {
   }
   let records: { address: string }[];
   try {
-    records = await lookup(host, { all: true });
+    records = await dnsLookup(host);
   } catch {
     throw new Error(`could not resolve host '${host}'`);
   }
@@ -333,11 +350,16 @@ async function assertSafeRemoteUrl(raw: string): Promise<void> {
   }
 }
 
-async function safeFetchWithRedirects(url: string, maxHops: number): Promise<Response> {
+async function safeFetchWithRedirects(
+  url: string,
+  maxHops: number,
+  fetchFn: typeof globalThis.fetch,
+  dnsLookup: (host: string) => Promise<{ address: string }[]>,
+): Promise<Response> {
   let current = url;
   for (let i = 0; i <= maxHops; i++) {
-    await assertSafeRemoteUrl(current);
-    const res = await fetch(current, { redirect: "manual" });
+    await assertSafeRemoteUrl(current, dnsLookup);
+    const res = await fetchFn(current, { redirect: "manual" });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       if (!loc) throw new Error(`redirect response ${res.status} missing Location header`);

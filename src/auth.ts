@@ -1,7 +1,8 @@
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { randomBytes } from "node:crypto";
-import { db, sha256, audit } from "./db.ts";
-import { config, effectiveBaseUrl, type Role } from "./config.ts";
+import { sha256 } from "./db.ts";
+import type { Role } from "./config.ts";
+import type { HubContext } from "./hub.ts";
 
 export const SESSION_COOKIE = "sp_session";
 
@@ -52,20 +53,21 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
-export function isHttpsRequest(req: FastifyRequest): boolean {
+export function isHttpsRequest(ctx: HubContext, req: FastifyRequest): boolean {
   if (req.protocol === "https") return true;
-  if (config.TRUST_PROXY) {
+  if (ctx.env.TRUST_PROXY) {
     const fwd = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim();
     if (fwd === "https") return true;
   }
-  return effectiveBaseUrl(req).startsWith("https://");
+  return ctx.settings.effectiveBaseUrl(req).startsWith("https://");
 }
 
 export function setSessionCookie(
+  ctx: HubContext,
   reply: FastifyReply,
   rawToken: string,
   req: FastifyRequest,
-  maxAgeSec: number = config.SESSION_TTL_HOURS * 3600,
+  maxAgeSec: number = ctx.env.SESSION_TTL_HOURS * 3600,
 ) {
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}`,
@@ -74,11 +76,11 @@ export function setSessionCookie(
     "SameSite=Lax",
     `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
   ];
-  if (isHttpsRequest(req)) parts.push("Secure");
+  if (isHttpsRequest(ctx, req)) parts.push("Secure");
   reply.header("Set-Cookie", parts.join("; "));
 }
 
-export function clearSessionCookie(reply: FastifyReply, req: FastifyRequest) {
+export function clearSessionCookie(ctx: HubContext, reply: FastifyReply, req: FastifyRequest) {
   const parts = [
     `${SESSION_COOKIE}=`,
     "Path=/",
@@ -86,20 +88,21 @@ export function clearSessionCookie(reply: FastifyReply, req: FastifyRequest) {
     "SameSite=Lax",
     "Max-Age=0",
   ];
-  if (isHttpsRequest(req)) parts.push("Secure");
+  if (isHttpsRequest(ctx, req)) parts.push("Secure");
   reply.header("Set-Cookie", parts.join("; "));
 }
 
 export function createSession(
+  ctx: HubContext,
   target: { userId?: number; adminId?: number },
   authMethod: string,
   req: FastifyRequest,
 ): string {
   // opportunistic cleanup of expired sessions
-  db.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run();
+  ctx.db.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run();
   const raw = randomBytes(32).toString("hex");
-  const ttlHours = Math.max(1, config.SESSION_TTL_HOURS);
-  db.prepare(
+  const ttlHours = Math.max(1, ctx.env.SESSION_TTL_HOURS);
+  ctx.db.prepare(
     `INSERT INTO sessions (id, user_id, admin_id, auth_method, expires_at, user_agent, ip)
      VALUES (?, ?, ?, ?, datetime('now', '+' || ? || ' hours'), ?, ?)`,
   ).run(
@@ -114,16 +117,16 @@ export function createSession(
   return raw;
 }
 
-export function deleteSession(rawToken: string | undefined) {
+export function deleteSession(ctx: HubContext, rawToken: string | undefined) {
   if (!rawToken) return;
-  db.prepare("DELETE FROM sessions WHERE id = ?").run(sha256(rawToken));
+  ctx.db.prepare("DELETE FROM sessions WHERE id = ?").run(sha256(rawToken));
 }
 
-export function deleteUserSessions(userId: number, exceptRawToken?: string) {
+export function deleteUserSessions(ctx: HubContext, userId: number, exceptRawToken?: string) {
   if (exceptRawToken) {
-    db.prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?").run(userId, sha256(exceptRawToken));
+    ctx.db.prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?").run(userId, sha256(exceptRawToken));
   } else {
-    db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    ctx.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
   }
 }
 
@@ -141,13 +144,13 @@ function bearer(req: FastifyRequest, allowQueryToken: boolean): string | null {
   return null;
 }
 
-function lookupToken(token: string): Actor | null {
+function lookupToken(ctx: HubContext, token: string): Actor | null {
   const hash = sha256(token);
-  const admin = db.prepare("SELECT id, name FROM admins WHERE token_hash = ?").get(hash) as
+  const admin = ctx.db.prepare("SELECT id, name FROM admins WHERE token_hash = ?").get(hash) as
     | { id: number; name: string }
     | undefined;
   if (admin) return { kind: "admin", id: admin.id, name: admin.name, role: "admin", via: "token" };
-  const row = db
+  const row = ctx.db
     .prepare(
       `SELECT t.id, t.name, t.scopes_json, t.revoked_at, t.expires_at, t.owner_user_id, u.disabled_at AS owner_disabled_at
        FROM tokens t
@@ -168,7 +171,7 @@ function lookupToken(token: string): Actor | null {
   if (!row || row.revoked_at) return null;
   if (row.owner_disabled_at) return null;
   if (row.expires_at) {
-    const expired = db.prepare("SELECT ? <= datetime('now') AS exp").get(row.expires_at) as { exp: number };
+    const expired = ctx.db.prepare("SELECT ? <= datetime('now') AS exp").get(row.expires_at) as { exp: number };
     if (expired.exp) return null;
   }
   return {
@@ -181,9 +184,9 @@ function lookupToken(token: string): Actor | null {
   };
 }
 
-function lookupSession(rawToken: string): Actor | null {
+function lookupSession(ctx: HubContext, rawToken: string): Actor | null {
   const id = sha256(rawToken);
-  const row = db
+  const row = ctx.db
     .prepare(
       `SELECT s.user_id, s.admin_id,
               u.email, u.display_name, u.role, u.groups_json, u.disabled_at, u.password_hash,
@@ -227,22 +230,28 @@ function lookupSession(rawToken: string): Actor | null {
   return null;
 }
 
-function touch(actor: Actor) {
+function touch(ctx: HubContext, actor: Actor) {
   if (actor.kind === "token") {
-    db.prepare("UPDATE tokens SET last_used_at = datetime('now') WHERE id = ?").run(actor.id);
+    ctx.db.prepare("UPDATE tokens SET last_used_at = datetime('now') WHERE id = ?").run(actor.id);
   }
 }
 
-export function resolveActor(req: FastifyRequest, opts?: { allowQueryToken?: boolean }): Actor | null {
+export function resolveActor(
+  ctx: HubContext,
+  req: FastifyRequest,
+  opts?: { allowQueryToken?: boolean; allowCookie?: boolean },
+): Actor | null {
   const t = bearer(req, opts?.allowQueryToken === true);
   if (t) {
-    const actor = lookupToken(t);
-    if (actor) touch(actor);
+    const actor = lookupToken(ctx, t);
+    if (actor) touch(ctx, actor);
     return actor;
   }
-  const cookie = getSessionCookie(req);
-  if (cookie) {
-    return lookupSession(cookie);
+  if (opts?.allowCookie !== false) {
+    const cookie = getSessionCookie(req);
+    if (cookie) {
+      return lookupSession(ctx, cookie);
+    }
   }
   return null;
 }
@@ -269,11 +278,11 @@ export function hasScope(actor: Actor, scope: string): boolean {
   return actor.scopes.includes(scope);
 }
 
-export function auditActor(actor: Actor, action: string, detail: unknown = {}) {
-  audit(actor.kind, actor.id, action, detail);
+export function auditActor(ctx: HubContext, actor: Actor, action: string, detail: unknown = {}) {
+  ctx.audit(actor.kind, actor.id, action, detail);
 }
 
-export function csrfCheck(req: FastifyRequest, reply: FastifyReply, actor: Actor): boolean {
+export function csrfCheck(ctx: HubContext, req: FastifyRequest, reply: FastifyReply, actor: Actor): boolean {
   if (actor.via !== "session") return true;
   const method = req.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
@@ -293,7 +302,7 @@ export function csrfCheck(req: FastifyRequest, reply: FastifyReply, actor: Actor
   try {
     const srcUrl = new URL(source);
     const allowedOrigins = new Set<string>();
-    const pubBase = effectiveBaseUrl(req);
+    const pubBase = ctx.settings.effectiveBaseUrl(req);
     if (pubBase) {
       try {
         allowedOrigins.add(new URL(pubBase).origin);
@@ -317,49 +326,31 @@ export function csrfCheck(req: FastifyRequest, reply: FastifyReply, actor: Actor
   return true;
 }
 
-export async function requireHuman(req: FastifyRequest, reply: FastifyReply) {
-  const actor = resolveActor(req, { allowQueryToken: false });
-  if (!actor) {
-    reply.code(401).send({ error: "unauthorized" });
-    return;
-  }
-  if (!isHuman(actor)) {
-    reply.code(403).send({ error: "forbidden: user or admin session required" });
-    return;
-  }
-  if (!csrfCheck(req, reply, actor)) return;
-  (req as any).actor = actor;
+export type RequiredRole = "human" | "editor" | "admin";
+
+export function actorOf(req: FastifyRequest): Actor {
+  return (req as any).actor as Actor;
 }
 
-export async function requireEditor(req: FastifyRequest, reply: FastifyReply) {
-  const actor = resolveActor(req, { allowQueryToken: false });
-  if (!actor) {
-    reply.code(401).send({ error: "unauthorized" });
-    return;
-  }
-  if (!isEditorOrAdmin(actor)) {
-    reply.code(403).send({ error: "forbidden: editor or admin role required" });
-    return;
-  }
-  if (!csrfCheck(req, reply, actor)) return;
-  (req as any).actor = actor;
-}
+const ROLE_CHECKS: Record<RequiredRole, { check: (a: Actor) => boolean; error: string }> = {
+  human: { check: isHuman, error: "forbidden: user or admin session required" },
+  editor: { check: isEditorOrAdmin, error: "forbidden: editor or admin role required" },
+  admin: { check: isAdmin, error: "forbidden: admin role required" },
+};
 
-export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
-  const actor = resolveActor(req, { allowQueryToken: false });
-  if (!actor) {
-    reply.code(401).send({ error: "unauthorized" });
-    return;
-  }
-  if (!isAdmin(actor)) {
-    reply.code(403).send({ error: "forbidden: admin role required" });
-    return;
-  }
-  if (!csrfCheck(req, reply, actor)) return;
-  (req as any).actor = actor;
-}
-
-// Keep alias for backwards compatibility, hardened to admin-only.
-export async function adminGuard(req: FastifyRequest, reply: FastifyReply) {
-  return requireAdmin(req, reply);
+export function requireRole(ctx: HubContext, role: RequiredRole) {
+  const { check, error } = ROLE_CHECKS[role];
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    const actor = resolveActor(ctx, req, { allowQueryToken: false });
+    if (!actor) {
+      reply.code(401).send({ error: "unauthorized" });
+      return;
+    }
+    if (!check(actor)) {
+      reply.code(403).send({ error });
+      return;
+    }
+    if (!csrfCheck(ctx, req, reply, actor)) return;
+    (req as any).actor = actor;
+  };
 }

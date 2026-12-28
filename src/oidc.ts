@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomBytes, verify as cryptoVerify, type JsonWebKey } from "node:crypto";
-import { db } from "./db.ts";
-import { oidcConfig, type Role } from "./config.ts";
+import type { Role } from "./config.ts";
+import type { HubContext } from "./hub.ts";
 
 export interface OidcDiscovery {
   issuer: string;
@@ -19,8 +19,25 @@ interface CacheEntry<T> {
 }
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const discoveryCache = new Map<string, CacheEntry<OidcDiscovery>>();
-const jwksCache = new Map<string, CacheEntry<(JsonWebKey & { kid?: string; alg?: string; use?: string })[]>>();
+
+export interface OidcCache {
+  discovery: Map<string, CacheEntry<OidcDiscovery>>;
+  jwks: Map<string, CacheEntry<(JsonWebKey & { kid?: string; alg?: string; use?: string })[]>>;
+  clear(): void;
+}
+
+export function createOidcCache(): OidcCache {
+  const discovery = new Map<string, CacheEntry<OidcDiscovery>>();
+  const jwks = new Map<string, CacheEntry<(JsonWebKey & { kid?: string; alg?: string; use?: string })[]>>();
+  return {
+    discovery,
+    jwks,
+    clear() {
+      discovery.clear();
+      jwks.clear();
+    },
+  };
+}
 
 function b64urlToBuf(input: string): Buffer {
   const padded = input.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(input.length / 4) * 4, "=");
@@ -43,34 +60,34 @@ export function genOidcParams(): { state: string; nonce: string; codeVerifier: s
   };
 }
 
-export async function fetchDiscovery(issuer: string, force = false): Promise<OidcDiscovery> {
+export async function fetchDiscovery(ctx: HubContext, issuer: string, force = false): Promise<OidcDiscovery> {
   const clean = issuer.replace(/\/+$/, "");
   if (!clean) throw new Error("OIDC issuer URL is not configured");
-  const cached = discoveryCache.get(clean);
+  const cached = ctx.oidcCache.discovery.get(clean);
   if (!force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) return cached.value;
 
   const url = `${clean}/.well-known/openid-configuration`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  const res = await ctx.fetch(url, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`OIDC discovery failed (${res.status}) at ${url}`);
   const doc = (await res.json()) as OidcDiscovery;
   if (!doc.issuer || !doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
     throw new Error("OIDC discovery document missing required endpoints");
   }
-  discoveryCache.set(clean, { value: doc, fetchedAt: Date.now() });
+  ctx.oidcCache.discovery.set(clean, { value: doc, fetchedAt: Date.now() });
   return doc;
 }
 
-async function fetchJwks(jwksUri: string, force = false) {
-  const cached = jwksCache.get(jwksUri);
+async function fetchJwks(ctx: HubContext, jwksUri: string, force = false) {
+  const cached = ctx.oidcCache.jwks.get(jwksUri);
   if (!force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) return cached.value;
 
-  const res = await fetch(jwksUri, { signal: AbortSignal.timeout(15_000) });
+  const res = await ctx.fetch(jwksUri, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`JWKS fetch failed (${res.status}) at ${jwksUri}`);
   const data = (await res.json()) as { keys?: (JsonWebKey & { kid?: string; alg?: string; use?: string })[] };
   if (!Array.isArray(data.keys) || data.keys.length === 0) {
     throw new Error("JWKS document contains no keys");
   }
-  jwksCache.set(jwksUri, { value: data.keys, fetchedAt: Date.now() });
+  ctx.oidcCache.jwks.set(jwksUri, { value: data.keys, fetchedAt: Date.now() });
   return data.keys;
 }
 
@@ -103,6 +120,7 @@ function verifyJwsSignature(alg: string, signingInput: Buffer, sig: Buffer, jwk:
 }
 
 export async function verifyIdToken(
+  ctx: HubContext,
   idToken: string,
   doc: OidcDiscovery,
   clientId: string,
@@ -123,11 +141,11 @@ export async function verifyIdToken(
     return keys.find((k) => (!k.use || k.use === "sig") && (!k.alg || k.alg === header.alg));
   };
 
-  let keys = await fetchJwks(doc.jwks_uri, false);
+  let keys = await fetchJwks(ctx, doc.jwks_uri, false);
   let jwk = pickKey(keys);
   if (!jwk) {
     // key rotation: force-refresh once
-    keys = await fetchJwks(doc.jwks_uri, true);
+    keys = await fetchJwks(ctx, doc.jwks_uri, true);
     jwk = pickKey(keys);
   }
   if (!jwk) throw new Error(`No matching JWK found for kid=${header.kid ?? "(none)"}`);
@@ -165,16 +183,17 @@ export async function verifyIdToken(
 }
 
 export async function buildAuthorizationUrl(
+  ctx: HubContext,
   redirectUri: string,
   state: string,
   nonce: string,
   codeVerifier: string,
 ): Promise<string> {
-  const cfg = oidcConfig();
+  const cfg = ctx.settings.oidc();
   if (!cfg.enabled || !cfg.issuer || !cfg.client_id) {
     throw new Error("OIDC is not fully configured");
   }
-  const doc = await fetchDiscovery(cfg.issuer);
+  const doc = await fetchDiscovery(ctx, cfg.issuer);
   const u = new URL(doc.authorization_endpoint);
   u.searchParams.set("response_type", "code");
   u.searchParams.set("client_id", cfg.client_id);
@@ -197,13 +216,14 @@ export interface OidcProfile {
 }
 
 export async function exchangeCodeAndGetProfile(
+  ctx: HubContext,
   code: string,
   redirectUri: string,
   codeVerifier: string,
   expectedNonce: string,
 ): Promise<OidcProfile> {
-  const cfg = oidcConfig();
-  const doc = await fetchDiscovery(cfg.issuer);
+  const cfg = ctx.settings.oidc();
+  const doc = await fetchDiscovery(ctx, cfg.issuer);
   const form = new URLSearchParams({
     grant_type: "authorization_code",
     code,
@@ -214,7 +234,7 @@ export async function exchangeCodeAndGetProfile(
   if (cfg.client_secret) {
     form.set("client_secret", cfg.client_secret);
   }
-  const res = await fetch(doc.token_endpoint, {
+  const res = await ctx.fetch(doc.token_endpoint, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
     body: form.toString(),
@@ -227,12 +247,12 @@ export async function exchangeCodeAndGetProfile(
   const tok = (await res.json()) as { id_token?: string; access_token?: string };
   if (!tok.id_token) throw new Error("OIDC token response missing id_token");
 
-  const idClaims = await verifyIdToken(tok.id_token, doc, cfg.client_id, expectedNonce);
+  const idClaims = await verifyIdToken(ctx, tok.id_token, doc, cfg.client_id, expectedNonce);
 
   let merged: Record<string, any> = { ...idClaims };
   if (doc.userinfo_endpoint && tok.access_token) {
     try {
-      const uiRes = await fetch(doc.userinfo_endpoint, {
+      const uiRes = await ctx.fetch(doc.userinfo_endpoint, {
         headers: { authorization: `Bearer ${tok.access_token}`, accept: "application/json" },
         signal: AbortSignal.timeout(10_000),
       });
@@ -271,14 +291,14 @@ export async function exchangeCodeAndGetProfile(
   };
 }
 
-export async function testOidcDiscovery(issuerOverride?: string) {
-  const cfg = oidcConfig();
+export async function testOidcDiscovery(ctx: HubContext, issuerOverride?: string) {
+  const cfg = ctx.settings.oidc();
   const issuer = (issuerOverride ?? cfg.issuer).replace(/\/+$/, "");
   if (!issuer) return { ok: false, detail: "No OIDC issuer URL configured" };
   const started = Date.now();
   try {
-    const doc = await fetchDiscovery(issuer, true);
-    const keys = await fetchJwks(doc.jwks_uri, true);
+    const doc = await fetchDiscovery(ctx, issuer, true);
+    const keys = await fetchJwks(ctx, doc.jwks_uri, true);
     return {
       ok: true,
       ms: Date.now() - started,
@@ -295,8 +315,8 @@ export async function testOidcDiscovery(issuerOverride?: string) {
   }
 }
 
-export function resolveOidcRole(groups: string[], existingRole?: Role, isFirstUser = false): Role {
-  const cfg = oidcConfig();
+export function resolveOidcRole(ctx: HubContext, groups: string[], existingRole?: Role, isFirstUser = false): Role {
+  const cfg = ctx.settings.oidc();
   const hasMapping = cfg.admin_groups.length > 0 || cfg.editor_groups.length > 0;
   if (hasMapping) {
     const norm = new Set(groups.map((g) => g.trim().toLowerCase()));
@@ -317,7 +337,7 @@ export class AuthError extends Error {
   }
 }
 
-export function upsertOidcUser(profile: OidcProfile): {
+export function upsertOidcUser(ctx: HubContext, profile: OidcProfile): {
   id: number;
   email: string;
   display_name: string;
@@ -326,8 +346,8 @@ export function upsertOidcUser(profile: OidcProfile): {
   linked: boolean;
   created: boolean;
 } {
-  const cfg = oidcConfig();
-  let row = db
+  const cfg = ctx.settings.oidc();
+  let row = ctx.db
     .prepare("SELECT * FROM users WHERE oidc_issuer = ? AND oidc_sub = ?")
     .get(profile.issuer, profile.sub) as any;
 
@@ -335,14 +355,14 @@ export function upsertOidcUser(profile: OidcProfile): {
   let created = false;
 
   if (!row && profile.email && profile.email_verified) {
-    const byEmail = db
+    const byEmail = ctx.db
       .prepare("SELECT * FROM users WHERE LOWER(email) = LOWER(?)")
       .get(profile.email) as any;
     if (byEmail) {
       if (byEmail.oidc_issuer && byEmail.oidc_sub && (byEmail.oidc_issuer !== profile.issuer || byEmail.oidc_sub !== profile.sub)) {
         throw new AuthError("This email is already linked to a different SSO identity", 409);
       }
-      db.prepare("UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?").run(
+      ctx.db.prepare("UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?").run(
         profile.issuer,
         profile.sub,
         byEmail.id,
@@ -356,9 +376,9 @@ export function upsertOidcUser(profile: OidcProfile): {
     if (!cfg.auto_provision) {
       throw new AuthError("Auto-provisioning is disabled. Ask an admin to create your account first.", 403);
     }
-    const count = (db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
-    const role = resolveOidcRole(profile.groups, undefined, count === 0);
-    const r = db
+    const count = (ctx.db.prepare("SELECT COUNT(*) n FROM users").get() as { n: number }).n;
+    const role = resolveOidcRole(ctx, profile.groups, undefined, count === 0);
+    const r = ctx.db
       .prepare(
         `INSERT INTO users (email, display_name, role, oidc_issuer, oidc_sub, groups_json, last_login_at)
          VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
@@ -380,8 +400,8 @@ export function upsertOidcUser(profile: OidcProfile): {
     throw new AuthError("Your account has been disabled", 403);
   }
 
-  const nextRole = resolveOidcRole(profile.groups, row.role as Role, false);
-  db.prepare(
+  const nextRole = resolveOidcRole(ctx, profile.groups, row.role as Role, false);
+  ctx.db.prepare(
     `UPDATE users SET role = ?, groups_json = ?, display_name = ?, last_login_at = datetime('now') WHERE id = ?`,
   ).run(nextRole, JSON.stringify(profile.groups), profile.display_name || row.display_name, row.id);
 

@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-// @ts-expect-error -- plain ESM browser module without .d.ts
 import {
   normalizeTimeZone,
   isValidTimeZone,
@@ -24,6 +23,8 @@ test("normalizeTimeZone and isValidTimeZone handle canonical casing, UTC aliases
   assert.equal(normalizeTimeZone("asia/ho_chi_minh"), "Asia/Ho_Chi_Minh");
   assert.equal(normalizeTimeZone("  Europe/Berlin  "), "Europe/Berlin");
   assert.equal(normalizeTimeZone("Asia/Kolkata"), "Asia/Kolkata");
+  assert.equal(normalizeTimeZone(":Asia/Tokyo", { allowPosixColon: true }), "Asia/Tokyo");
+  assert.equal(normalizeTimeZone(":Asia/Tokyo"), null);
 
   assert.equal(normalizeTimeZone(""), null);
   assert.equal(normalizeTimeZone("   "), null);
